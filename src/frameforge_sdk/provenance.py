@@ -43,13 +43,22 @@ def provenance_enabled(explicit: bool | None = None) -> bool:
     )
 
 
+#: This package's directory, as it appears inside a frame filename.
+_PACKAGE_DIR = "/" + Path(__file__).resolve().parent.name + "/"
+
+
 def capture_author_site() -> dict[str, Any] | None:
     """Return the first stack frame outside ``frameforge_sdk`` in O(stack depth)."""
     frame = sys._getframe(1)
     while frame is not None:
         filename = frame.f_code.co_filename
         normalized = filename.replace("\\", "/")
-        if "/frameforge/sdk/" not in normalized:
+        # The package directory, resolved once from this module's own location
+        # rather than hardcoded: the path was `/frameforge/sdk/` inside the
+        # monorepo and is `/frameforge_sdk/` as a distribution, and a stale
+        # literal here does not fail loudly — it silently blames the SDK's own
+        # internals for the author's call site.
+        if _PACKAGE_DIR not in normalized:
             return {
                 "file": Path(filename).name,
                 "line": int(frame.f_lineno),

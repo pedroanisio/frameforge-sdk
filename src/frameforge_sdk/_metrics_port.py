@@ -12,21 +12,56 @@ dependency. With `frameforge-sdk[metrics]` installed the real measurement is
 used; without it this module answers exactly as upstream answers on a machine
 with no fontTools, so results are unchanged rather than degraded silently.
 
-NOTE (extraction gap): `frameforge_fonts` currently exposes a font STORE and
-harfbuzz shaping — provisioning and `shape_text` — not the fc-match/advance
-reader this port needs. Until a `frameforge_fonts.metrics` module lands (a port
-of the monorepo's `font_metrics.py`), the extra resolves to the estimate path.
-`tests/test_metrics_port.py` pins both branches so the day it lands is a
-one-line change here, not a behavioural surprise.
+`frameforge_fonts.metrics` now owns portable closure metrics. That module is
+not a host/fontconfig provider, so this port feature-detects the older surface
+instead of assuming every module named ``metrics`` implements it.
 """
 from __future__ import annotations
 
-try:  # frameforge-sdk[metrics]
-    from frameforge_fonts import metrics as _impl  # type: ignore[attr-defined]
-except ImportError:  # pragma: no cover - exercised by the absent-extra branch
-    _impl = None
 
-__all__ = ["available", "real_metrics_enabled", "measure_text", "resolve_font_file"]
+def _is_host_metrics_provider(impl) -> bool:
+    """Whether ``impl`` implements the legacy host/fontconfig metrics port."""
+    return (
+        callable(getattr(impl, "real_metrics_enabled", None))
+        and callable(getattr(impl, "measure_text", None))
+        and (
+            callable(getattr(impl, "resolve_font_file", None))
+            or callable(getattr(impl, "_resolve_font_file", None))
+        )
+    )
+
+
+def _load():
+    """The first real advance-width provider available, else None.
+
+    Two can supply it, and the order matters:
+
+    1. `frameforge_fonts.metrics` — the intended long-term home, installed via
+       `frameforge-sdk[metrics]`.
+    2. the engine's `frameforge.rendering.infrastructure.font_metrics` — the
+       implementation this module was extracted alongside. It is still the only
+       working one today, and the engine calls back into this SDK for layout,
+       so omitting it would silently downgrade the engine's own measurement
+       from real advances to the estimate. That is a regression, not a
+       degradation, and it is exactly what a "graceful fallback" is good at
+       hiding.
+    """
+    try:
+        from frameforge_fonts import metrics as impl  # type: ignore[attr-defined]
+        if _is_host_metrics_provider(impl):
+            return impl
+    except ImportError:
+        pass
+    try:
+        from frameforge_render.infrastructure import font_metrics as impl
+        return impl if _is_host_metrics_provider(impl) else None
+    except ImportError:
+        return None
+
+
+_impl = _load()
+
+__all__ = ["available", "measure_text", "real_metrics_enabled", "resolve_font_file"]
 
 
 def available() -> bool:
@@ -57,4 +92,5 @@ def resolve_font_file(font_family: str, bold: bool) -> str | None:
     """The font file fontconfig would resolve, or None when unavailable."""
     if _impl is None:
         return None
-    return _impl.resolve_font_file(font_family, bold)
+    resolve = getattr(_impl, "resolve_font_file", None) or _impl._resolve_font_file
+    return resolve(font_family, bold)

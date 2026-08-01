@@ -55,7 +55,7 @@ def svg_to_objects(svg: Any, *, box: Any = None, data_attrs: bool = False) -> li
     attributes onto ``meta['data']``.
 
     This is the SDK-visible entry to
-    :func:`frameforge.vision.infrastructure.svg_import.svg_to_objects`
+    :func:`frameforge_vision.infrastructure.svg_import.svg_to_objects`
     (imported lazily so the SDK stays light). Honest limits: solid paints with
     group inheritance and transform passthrough; no gradients-by-reference,
     ``<use>``, ``clipPath``/``mask``, CSS ``<style>`` rules, or ``<text>``.
@@ -66,14 +66,14 @@ def svg_to_objects(svg: Any, *, box: Any = None, data_attrs: bool = False) -> li
     with the transform instead of masking in page coordinates.
     """
     try:
-        from frameforge.vision.infrastructure.svg_import import (
+        from frameforge_vision.infrastructure.svg_import import (
             svg_to_objects as _ingest)
-    except ImportError as exc:  # the vector-import stage lives with the engine
+    except ImportError as exc:  # the vector-import stage lives with the vision lane
         raise ImportError(
             "svg_to_objects() needs the FrameForge vector-import stage, which "
-            "ships with the engine distribution rather than the authoring SDK: "
-            "pip install frameforge. Everything else in frameforge-sdk works "
-            "without it.") from exc
+            "ships in the `frameforge-vision` package rather than the authoring "
+            "SDK: pip install frameforge-vision. Everything else in "
+            "frameforge-sdk works without it.") from exc
 
     return _ingest(svg, box=box, data_attrs=data_attrs)
 

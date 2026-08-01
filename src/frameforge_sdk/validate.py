@@ -11,6 +11,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from frameforge_sdk.metrics import MetricsProvider
 from frameforge_sdk.model import validate_document
 
 
@@ -76,6 +77,7 @@ def validate_static_rules(
     *,
     text_fit: bool = True,
     real_metrics: bool | None = None,
+    metrics_provider: MetricsProvider | None = None,
 ) -> ValidationReport:
     """Validate structure, static rules, and text fit by default.
 
@@ -108,14 +110,20 @@ def validate_static_rules(
             )
         return ValidationReport(ok=False, issues=tuple(issues))
 
-    issues.extend(_tooling_issues(raw, text_fit=text_fit, real_metrics=real_metrics))
+    issues.extend(_tooling_issues(
+        raw,
+        text_fit=text_fit,
+        real_metrics=real_metrics,
+        metrics_provider=metrics_provider,
+    ))
     issues.extend(_sdk_issues(raw, targets or []))
     ok = not any(issue.severity == "error" for issue in issues)
     return ValidationReport(ok=ok, issues=tuple(issues))
 
 
 def _tooling_issues(
-    raw: dict[str, Any], *, text_fit: bool, real_metrics: bool | None
+    raw: dict[str, Any], *, text_fit: bool, real_metrics: bool | None,
+    metrics_provider: MetricsProvider | None,
 ) -> list[Issue]:
     tooling_validate = _load_tooling_validate()
 
@@ -123,11 +131,13 @@ def _tooling_issues(
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(raw, fh)
-        _, findings, _code = tooling_validate.validate_doc(
-            path,
-            text_fit=text_fit,
-            real_metrics=real_metrics,
-        )
+        kwargs: dict[str, Any] = {
+            "text_fit": text_fit,
+            "real_metrics": real_metrics,
+        }
+        if metrics_provider is not None:
+            kwargs["metrics_provider"] = metrics_provider
+        _, findings, _code = tooling_validate.validate_doc(path, **kwargs)
     finally:
         try:
             os.unlink(path)
@@ -533,4 +543,79 @@ def _finding_path_to_pointer(path: str) -> str:
 
 
 __all__ = ["EngineUnavailable", "Issue", "StaticValidationError", "ValidationReport",
+           "lint_deprecations", "migrate_deprecations",
            "validate_static_rules"]
+
+
+# --------------------------------------------------------------------------- #
+#  Deprecated forms — the contract's lint, surfaced in the SDK's vocabulary    #
+# --------------------------------------------------------------------------- #
+# The contract package owns the registry and the codemod (`frameforge_api.
+# deprecations`); this is the adapter, not a second implementation. An SDK user
+# should not have to reach past the SDK to learn that the document they just
+# built uses a spelling the contract is retiring, and a second copy of the rules
+# would be a drift hazard of exactly the kind the registry exists to remove.
+def _deprecation_issue(finding: Any) -> Issue:
+    dep = finding.deprecation
+    hint = "" if finding.automatic else "  (not auto-fixable — resolve by hand)"
+    return Issue(
+        rule_id=finding.id,
+        severity=finding.severity,
+        path=finding.path,
+        message=f"{finding.detail} — use `{dep.replacement}`{hint}",
+    )
+
+
+def lint_deprecations(model: Any) -> ValidationReport:
+    """Report every deprecated FrameForge form in `model`, without changing it.
+
+    Takes a built model *or* a raw mapping, and deliberately does NOT validate
+    first: two of the registry's forms (the pre-P3 `stroke` bundle and the
+    pre-P4 `size` object) are rejected by the contract, so a lint that required
+    a valid document could never report the two that matter most.
+
+    Severity carries the contract's own three-value vocabulary, which is wider
+    than the two `validate_static_rules` uses: ``info`` for a form that is still
+    accepted, ``warning`` for the `tokens.text_styles` shadowing hazard, and
+    ``error`` for a form the contract rejects. ``ok`` is still decided on
+    ``error`` alone, so a document full of accepted-but-discouraged spellings
+    lints clean-ish rather than failing a build.
+
+    Kept out of :func:`validate_static_rules` on purpose: deprecation is a
+    housekeeping question, not a structural verdict, and folding it in would
+    make every existing caller start reporting issues on documents that are
+    perfectly correct today.
+    """
+    from frameforge_api import scan_document
+
+    issues = tuple(_deprecation_issue(f) for f in scan_document(_as_raw(model)))
+    return ValidationReport(
+        ok=not any(issue.severity == "error" for issue in issues), issues=issues)
+
+
+def migrate_deprecations(model: Any) -> tuple[dict[str, Any], ValidationReport]:
+    """Rewrite every auto-migratable deprecated form; return `(document, report)`.
+
+    The input is never mutated and the operation is idempotent — running it
+    twice changes nothing the second time — so it is safe in a build step.
+
+    The report is what was *found*; anything in it with ``automatic`` false was
+    left alone deliberately (a shared `stroke_style` token the codemod will not
+    edit on your behalf, or a `dash` that contradicts an explicit
+    `stroke_dasharray`). ``report.ok`` therefore answers "is the migration
+    finished", not "was anything found".
+    """
+    from frameforge_api import migrate_document
+
+    result = migrate_document(_as_raw(model))
+    issues = tuple(_deprecation_issue(f) for f in result.manual)
+    return result.document, ValidationReport(ok=not issues, issues=issues)
+
+
+def _as_raw(model: Any) -> dict[str, Any]:
+    """A plain dict, whether we were handed a model or already-raw data."""
+    if hasattr(model, "model_dump"):
+        return model.model_dump(by_alias=True, exclude_none=True)
+    if isinstance(model, dict):
+        return model
+    raise TypeError(f"expected a FrameForge document or model, got {type(model).__name__}")

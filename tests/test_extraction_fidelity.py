@@ -158,7 +158,8 @@ def test_third_party_dependencies_are_all_declared():
         "frameforge_api",                         # required: the contract
         "frameforge_sdk",                         # self
         "frameforge_fonts", "fontTools",          # [metrics] extra
-        "frameforge",                             # engine, lazy in io.svg_to_objects
+        "frameforge", "frameforge_render",        # engine/conform, optional/lazy
+        "frameforge_vision",                      # [svg] extra
     }
     stdlib = set(sys.stdlib_module_names)
     found: set[str] = set()

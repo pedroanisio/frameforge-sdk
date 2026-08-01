@@ -31,11 +31,14 @@ classifiers = [
 # list short: the contract, and a YAML parser for the serialize/parse round
 # trip. Everything else the 59 modules need is the standard library.
 dependencies = [
-    "frameforge-api>=1.0.0",
+    "frameforge-api>=1.2.0",   # the deprecation registry + codemod (`ff-codemod`)
     "pyyaml>=6",
 ]
 
 [project.optional-dependencies]
+# `svg_to_objects()` ingests an existing SVG into native objects. The
+# vector-import stage lives in the vision lane, so it is an extra here.
+svg = ["frameforge-vision>=1.0,<2"]
 # Real glyph-advance measurement (`measure_text`, `fit_width`, `wrap_text`,
 # `kerned_spans`). WITHOUT this the SDK still measures — it falls back to the
 # per-character advance estimate, exactly as the monorepo does when fontTools
@@ -58,8 +61,9 @@ Issues = "https://github.com/pedroanisio/frameforge-sdk/issues"
 # requirements. If frameforge-sdk is ever published to an index, those two must
 # be there as well, or the wheel will not install for anyone.
 [tool.uv.sources]
-frameforge-api = { git = "https://github.com/pedroanisio/frameforge-api.git", branch = "main" }
-frameforge-fonts = { git = "https://github.com/pedroanisio/frameforge-fonts.git", branch = "main" }
+frameforge-api = { path = "../frameforge-api", editable = true }
+frameforge-fonts = { path = "../frameforge-fonts", editable = true }
+frameforge-vision = { path = "../frameforge-vision", editable = true }
 
 [dependency-groups]
 dev = [

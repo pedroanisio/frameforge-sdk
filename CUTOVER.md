@@ -1,11 +1,15 @@
 # Cutover — what the monorepo must do
 
-The package in this repository is **complete and proven**: it extracts,
-imports, authors, and builds with the engine blocked. Nothing in the
-`frameforge` monorepo has been touched yet. This file is the remaining work,
-measured rather than estimated.
-
-Read it before running `make extract` in anger: the extraction is the easy half.
+> **STATUS 2026-08-01 — THE CUTOVER IS DONE.** `src/frameforge/sdk/` is deleted
+> from the monorepo, `conform.py` was relocated to `frameforge/conform.py`, and
+> 294 files were codemodded onto `frameforge_sdk` / `frameforge.conform`. This
+> file is kept as the record of what was decided and what it cost. Sections 1-3
+> describe the seam as measured; section 4 is annotated with what actually
+> happened; section 5 lists the gaps that are still open.
+>
+> `tooling/extract_sdk.py` and the fidelity tests that compared this tree
+> against `src/frameforge/sdk/` are now historical — there is no upstream copy
+> left to compare against. **This repository is the source of truth for the SDK.**
 
 ---
 
@@ -94,14 +98,11 @@ Each step is independently green — no step leaves the monorepo broken.
    (`[tool.uv.sources]`, dev-only — the built wheel still declares plain
    requirements).
 
-2. **Land `frameforge_fonts.metrics`.** The `[metrics]` extra is wired but
-   currently inert: `frameforge-fonts` exposes a font *store* and harfbuzz
-   shaping (`shape_text`, `FontStore`, closures), not the fc-match +
-   advance-width reader `metrics.py` calls. Port the monorepo's
-   `rendering/infrastructure/font_metrics.py` — it is stdlib-only — exposing
-   `real_metrics_enabled`, `measure_text`, and a public `resolve_font_file`.
-   `_metrics_port.py` already calls exactly that surface, so this is a
-   drop-in; until it lands, measurement uses the documented estimate.
+2. **Completed 2026-08-01: land portable closure metrics.**
+   `frameforge-fonts` now owns `closure_provider()` and shaped face metrics;
+   this SDK exposes it through `closure_metrics()` and `metrics_provider=` on
+   every measurement helper and static validation. The host/fontconfig port is
+   intentionally separate because it is not portable.
 
 3. **Move `conform.py` to `frameforge/conform.py`** in the monorepo, importing
    `frameforge_sdk` for the model access it needs. It is the only module that
@@ -121,10 +122,10 @@ Each step is independently green — no step leaves the monorepo broken.
 
 ## 5. Known gaps, honestly
 
-- **The `[metrics]` extra is inert** until step 2. `_metrics_port.available()`
-  returns `False`, and `measure_text` estimates. This is upstream's own
-  fontTools-absent behaviour, so nothing regresses — but the extra promises
-  something it cannot yet deliver, and that is a promise with a deadline.
+- **Closed 2026-08-01 — the `[metrics]` extra is active.** Call
+  `closure_metrics()` and pass the resulting provider to authoring,
+  validation, and render entry points. Calls that omit a provider retain the
+  historical host/estimate behavior.
 
 - **Vendored docstrings still name monorepo paths.** Seven modules carry prose
   like ``:mod:`frameforge.model``` or

@@ -158,8 +158,10 @@ from frameforge_sdk.solids import (extrude, loft, revolve, section_loops,
 from frameforge_sdk import planar
 from frameforge_sdk.planar import (chamfer_ring, extend_segment, fill_regions,
                                    fillet_ring, trim_segment)
-from frameforge_sdk.metrics import (fit_width, font_kern_pairs, kerned_spans,
-                                    measure_text, text_height, wrap_text)
+from frameforge_sdk.metrics import (FaceMetrics, MetricsProvider,
+                                    closure_metrics, fit_width, font_kern_pairs,
+                                    kerned_spans, measure_text, text_height,
+                                    wrap_text)
 from frameforge_sdk.model import (
     HEAD_VERSION,
     Document,
@@ -283,7 +285,15 @@ from frameforge_sdk.paint import (
     text_style,
     turbulence,
 )
-from frameforge_sdk.validate import Issue, StaticValidationError, ValidationReport, validate_static_rules
+from frameforge_sdk.validate import (
+    EngineUnavailable,
+    Issue,
+    StaticValidationError,
+    ValidationReport,
+    lint_deprecations,
+    migrate_deprecations,
+    validate_static_rules,
+)
 from frameforge_sdk.widgets import (
     Panel,
     Theme,
@@ -330,8 +340,10 @@ __all__ = [
     "DocumentBuilder",
     "DeploymentDiagramOptions",
     "Edge",
+    "EngineUnavailable",
     "ExpandOptions",
     "ExpandedDocument",
+    "FaceMetrics",
     "FigureAsset",
     "FigureContent",
     "FigurePlacement",
@@ -419,6 +431,7 @@ __all__ = [
     "clip_polygon",
     "clip_rect",
     "closed_palette",
+    "closure_metrics",
     "color_guide",
     "column",
     "compose_activity_diagram",
@@ -517,6 +530,7 @@ __all__ = [
     "md",
     "measure_fits",
     "measure_text",
+    "MetricsProvider",
     "merge_figure_defs",
     "mirror",
     "mix",
@@ -616,6 +630,8 @@ __all__ = [
     "trim_segment",
     "turbulence",
     "turtle",
+    "lint_deprecations",
+    "migrate_deprecations",
     "validate_document",
     "validate_activity_diagram",
     "validate_class_diagram",

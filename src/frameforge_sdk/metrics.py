@@ -18,14 +18,63 @@ shapes the builders accept — and the whole chain is handed to ``fc-match``.
 from __future__ import annotations
 
 import re
-from typing import Sequence
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Protocol, TypeAlias
 
 from frameforge_sdk import _metrics_port as _fm
 
-__all__ = ["fit_width", "font_kern_pairs", "kerned_spans", "measure_text",
-           "wrap_text", "text_height"]
+__all__ = [
+    "FaceMetrics",
+    "MetricsProvider",
+    "closure_metrics",
+    "fit_width",
+    "font_kern_pairs",
+    "kerned_spans",
+    "measure_text",
+    "text_height",
+    "wrap_text",
+]
 
 FontFamily = str | Sequence[str]
+
+
+class FaceMetrics(Protocol):
+    """One exact face selected by a reusable metrics provider."""
+
+    def width(self, text: str, font_size: float) -> float: ...
+
+
+MetricsProvider: TypeAlias = Callable[[str, bool], FaceMetrics | None]
+
+
+def closure_metrics(
+    closure_path: str | Path,
+    *,
+    store_root: str | Path | None = None,
+    strict: bool = False,
+    generics: Mapping[str, str] | None = None,
+) -> MetricsProvider:
+    """Load a portable ``.fp`` closure as the SDK's exact metrics provider.
+
+    This import is lazy so the core SDK remains dependency-light. Install
+    ``frameforge-sdk[metrics]`` to use it. The returned provider is reusable:
+    pass the same value to every author-time measurement helper and to the
+    renderer's ``metrics_provider`` argument.
+    """
+    try:
+        from frameforge_fonts import closure_provider
+    except ImportError as exc:
+        raise ImportError(
+            "closure_metrics() requires the metrics extra: "
+            "pip install 'frameforge-sdk[metrics]'"
+        ) from exc
+    return closure_provider(
+        closure_path,
+        store_root=store_root,
+        strict=strict,
+        generics=generics,
+    )
 
 
 def _chain(font_family: FontFamily) -> str:
@@ -58,6 +107,7 @@ def measure_text(
     feature_settings: str | None = None,
     variation_settings: str | None = None,
     real_metrics: bool | None = None,
+    metrics_provider: MetricsProvider | None = None,
 ) -> float:
     """Return the rendered width of ``text`` in pixels.
 
@@ -71,6 +121,10 @@ def measure_text(
     """
     s = str(text)
     effective_bold = bool(bold) or _variation_weight_is_bold(variation_settings)
+    if metrics_provider is not None:
+        metrics = metrics_provider(_chain(font_family), effective_bold)
+        if metrics is not None:
+            return float(metrics.width(s, float(font_size)))
     if _fm.real_metrics_enabled(real_metrics):
         real = _fm.measure_text(s, _chain(font_family), float(font_size), effective_bold)
         if real is not None:
@@ -87,6 +141,7 @@ def fit_width(
     feature_settings: str | None = None,
     variation_settings: str | None = None,
     real_metrics: bool | None = None,
+    metrics_provider: MetricsProvider | None = None,
     tolerance: float = 0.5,
 ) -> float:
     """Return a positioned-text box width accepted by the line breaker.
@@ -103,6 +158,7 @@ def fit_width(
         feature_settings=feature_settings,
         variation_settings=variation_settings,
         real_metrics=real_metrics,
+        metrics_provider=metrics_provider,
     ) + max(0.0, float(tolerance))
 
 
@@ -116,6 +172,7 @@ def wrap_text(
     feature_settings: str | None = None,
     variation_settings: str | None = None,
     real_metrics: bool | None = None,
+    metrics_provider: MetricsProvider | None = None,
 ) -> list[str]:
     """Greedily word-wrap ``text`` to ``width`` pixels, returning the lines.
 
@@ -136,6 +193,7 @@ def wrap_text(
             feature_settings=feature_settings,
             variation_settings=variation_settings,
             real_metrics=real_metrics,
+            metrics_provider=metrics_provider,
         )
 
     out: list[str] = []
@@ -176,6 +234,7 @@ def text_height(
     feature_settings: str | None = None,
     variation_settings: str | None = None,
     real_metrics: bool | None = None,
+    metrics_provider: MetricsProvider | None = None,
 ) -> float:
     """Return the total height (px) of ``text`` wrapped to ``width``.
 
@@ -191,6 +250,7 @@ def text_height(
         feature_settings=feature_settings,
         variation_settings=variation_settings,
         real_metrics=real_metrics,
+        metrics_provider=metrics_provider,
     )
     return len(lines) * float(font_size) * float(line_height)
 

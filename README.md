@@ -42,6 +42,35 @@ Roughly 320 exports over 60 modules, all of it composition:
 | **Diagrams** | 14 UML 2.5.1 composers + Sugiyama layout, `Chart`, `Graph`, `sparkline` |
 | **Generative** | `Noise`, `Rand`, Halton/Poisson sampling, fractals, `Hand` (seeded imperfection) |
 | **Content** | `from_markdown`, `md`, `span`, `paragraph`, `lorem`, patterns, themes |
+| **Housekeeping** | `lint_deprecations`, `migrate_deprecations` — find and rewrite retired FrameForge spellings |
+
+### Deprecated forms
+
+```python
+from frameforge_sdk import lint_deprecations, migrate_deprecations
+
+report = lint_deprecations(doc)                 # read-only; never mutates
+for issue in report.issues:
+    print(issue.severity, issue.path, issue.rule_id, issue.message)
+
+migrated, report = migrate_deprecations(doc)    # returns a NEW document
+```
+
+Both are adapters over `frameforge_api.deprecations` — one registry, not a
+second copy of the rules — so `issue.rule_id` joins straight to
+`frameforge_api.DEPRECATIONS`, and the contract's `code` field joins to the
+`deprecated-alias` advisory the engine's validator already emits.
+
+`severity` carries the contract's three values here: `info` for a form that is
+still accepted, `warning` for the `tokens.text_styles` shadowing hazard, and
+`error` for one the contract rejects (the pre-P3 `stroke` bundle, the pre-P4
+`size` object). `report.ok` is still decided on `error` alone, so a document
+full of accepted-but-discouraged spellings does not fail a build.
+
+Deliberately **not** folded into `validate_static_rules`: that answers "is this
+well-formed", and making it also answer "is this tidy" would start reporting
+issues on every correct document a caller has today. `migrate_deprecations`
+does not mutate its input and is idempotent, so it is safe in a build step.
 
 ## What is NOT here (by design)
 
@@ -65,20 +94,43 @@ from frameforge.conform import legibility_report  # verify
 here because it is an authoring verb, but vector import lives with the engine,
 so calling it without `frameforge` installed raises an ImportError that says so.
 
-## Optional: real font metrics
+## Optional: portable closure metrics
 
-`measure_text`, `fit_width`, `wrap_text` and `kerned_spans` measure with a
-per-character advance estimate by default. Install the extra for real
-glyph advances read from the font fontconfig would actually resolve:
+`measure_text`, `fit_width`, `wrap_text`, and `text_height` use a
+per-character estimate by default. Install the extra and load a `.fp` closure
+to make author-time geometry use the exact SHA-256-pinned font bytes:
 
 ```bash
 pip install 'frameforge-sdk[metrics]'
 ```
 
-Without it, measurement still works — it estimates, exactly as the engine does
-on a machine without fontTools. Nothing silently degrades; the estimate is the
-documented default, and `frameforge_sdk._metrics_port.available()` tells you
-which path you are on.
+```python
+from frameforge_sdk import closure_metrics, measure_text, validate_static_rules
+
+provider = closure_metrics(
+    "book.fp",
+    store_root=".frameforge-font-store",
+    strict=True,
+    generics={"sans-serif": "Inter"},
+)
+width = measure_text(
+    "Measured before geometry",
+    font_family="Inter, sans-serif",
+    font_size=18,
+    metrics_provider=provider,
+)
+report = validate_static_rules(doc, metrics_provider=provider)
+```
+
+Pass the same provider to `fit_width`, `wrap_text`, `text_height`, and the
+renderer/conformance `metrics_provider` argument. A provider always outranks
+`real_metrics`; `strict=True` propagates a missing-face error instead of
+silently estimating with different bytes.
+
+`real_metrics=True` remains the legacy host-bound mode when an engine metrics
+adapter is installed. It asks fontconfig which local face to use, so it is
+faithful to that host but not portable. Without a provider or host adapter,
+measurement uses the documented estimate.
 
 ## Relationship to the other packages
 
@@ -89,12 +141,21 @@ frameforge-api      the contract: what a document IS          (pydantic only)
 frameforge-sdk      composition: how to BUILD one             (+ pyyaml)
     ^
     |
-frameforge          the engine: render, measure, verify, MCP
+frameforge-render   the engine: render and measure pixels
+    ^
+    |
+frameforge          conform + CLI integration
+    ^
+    |
+frameforge-mcp      agent-facing author → render → verify tools
 ```
 
 Each layer depends only downward. You can validate a document with just the
 contract, build one with just the SDK, and never install an engine until you
 need pixels.
+
+See [MIGRATION.md](MIGRATION.md) for the estimate/host-metrics cutover and
+`examples/closure_metrics.py` for a runnable measurement command.
 
 ## Provenance
 
