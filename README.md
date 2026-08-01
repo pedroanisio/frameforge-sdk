@@ -37,12 +37,17 @@ Roughly 320 exports over 60 modules, all of it composition:
 | **Authoring** | `DocumentBuilder`, `PageBuilder`, `MasterBuilder`, `FlowBuilder`, `BookBuilder`, `StackBuilder` |
 | **Layout** | `grid`, `row`, `column`, `inset`, `Box`, `johnston_margins`, `modular_scale`, `measure_fits` |
 | **Geometry** | `Path`, `Vec2`/`Vec3`, `Mat3`/`Mat4`, hulls, intersections, `Scene3D`, solids, manifolds, lattices |
+| **Viewing** | `ViewingPipeline` — one clip → project → cull → depth-order pipeline, composed by `Scene3D` |
+| **Curves** | `RationalBezier`, `circular_arc` (exact conics), `nurbs_curve`/`nurbs_surface`, `hermite`, `fit_cubic`, `curve_curve_intersections` |
+| **Spatial** | `AABBTree` (BVH broad phase), `Quadtree` (range + nearest) |
 | **Vector ops** | `planar` (Pathfinder booleans, offset, fills), `stroke_outline`, `repeat_along_path`, `text_on_path` |
 | **Colour** | `chevreul` (the painter's wheel, WCAG contrast, closed palettes), `colorspace` (Lab/LCh, OKLab/OKLCh) |
 | **Diagrams** | 14 UML 2.5.1 composers + Sugiyama layout, `Chart`, `Graph`, `sparkline` |
 | **Generative** | `Noise`, `Rand`, Halton/Poisson sampling, fractals, `Hand` (seeded imperfection) |
 | **Content** | `from_markdown`, `md`, `span`, `paragraph`, `lorem`, patterns, themes |
 | **Housekeeping** | `lint_deprecations`, `migrate_deprecations` — find and rewrite retired FrameForge spellings |
+| **Authoring errors** | `explain_validation_error` — a rejected document reported at the file and line that wrote it, with did-you-mean |
+| **Named fields** | `object_fields`, `flow_fields`, `render_output`, `rendering_contract` — checked, completable keywords for contract keys the builders leave to `**fields` |
 
 ### Deprecated forms
 
@@ -71,6 +76,74 @@ Deliberately **not** folded into `validate_static_rules`: that answers "is this
 well-formed", and making it also answer "is this tidy" would start reporting
 issues on every correct document a caller has today. `migrate_deprecations`
 does not mutate its input and is idempotent, so it is safe in a build step.
+
+## When the contract says no
+
+Every builder ends in `**fields`, so the whole contract is reachable — and a
+mistyped key is always caught, because the contract is closed. What you used to
+get back was the contract's coordinates:
+
+```
+pages.0.page.layers.0.objects.0.rect.strok_opacity
+  Extra inputs are not permitted
+```
+
+which is precise about *what* and silent about *where*. `build()` now attaches
+the authoring site and a suggestion:
+
+```
+my_deck.py:7 in cover_page
+  unknown key 'strok_opacity' — did you mean 'stroke_opacity'?
+```
+
+The file and line come from provenance capture, which is **opt-in** because it
+records a stack per authored node:
+
+```python
+doc = DocumentBuilder(title="deck", capture_provenance=True)   # or FRAMEFORGE_SDK_PROVENANCE=1
+```
+
+Without it the suggestion still works and the report tells you how to turn
+locations on. `build()` still raises `pydantic.ValidationError` — the
+explanation rides along as a note (PEP 678), so existing `except` clauses are
+untouched.
+
+To handle it yourself, or to hand it to an MCP server:
+
+```python
+from frameforge_sdk import explain_validation_error
+
+try:
+    doc.build()
+except ValidationError as exc:
+    report = explain_validation_error(exc, doc.provenance_map())
+    print(report.format())          # human
+    payload = report.to_dict()      # JSON-safe: pointer, key, kind, suggestion, site
+```
+
+## Naming the keys the builders leave open
+
+`tooling/audit_api_coverage.py` measures the SDK against the contract. It found
+every class expressible, but 277 keys reachable only by hand-writing them into
+`**fields` — no completion, no check until `build()`. Four `ObjBase` keys were
+140 of those on their own, inherited by all 35 object types and named nowhere.
+
+`fieldsets` names them, validated where you write them:
+
+```python
+from frameforge_sdk import object_fields, render_output
+
+page.rect(box, **object_fields(grid_span=[1, 2], stroke_opacity=0.5))
+
+doc.define_target("print", canvas="A4",
+                  output=render_output(dpi=300, crop_marks=True, color_space="cmyk"))
+```
+
+`object_fields(grid_spn=...)` is a `TypeError` from Python itself;
+`object_fields(grid_span="two")` is a `ValidationError` naming `ObjBase`. Both
+land at the call, not at `build()`. `named_keys()` returns the roster as data.
+
+Run `make audit` to see the current numbers.
 
 ## What is NOT here (by design)
 
@@ -154,24 +227,83 @@ Each layer depends only downward. You can validate a document with just the
 contract, build one with just the SDK, and never install an engine until you
 need pixels.
 
-See [MIGRATION.md](MIGRATION.md) for the estimate/host-metrics cutover and
-`examples/closure_metrics.py` for a runnable measurement command.
+See [MIGRATION.md](MIGRATION.md) for the estimate/host-metrics cutover and the
+`ViewingPipeline.project` clipping change, and `examples/closure_metrics.py` for
+a runnable measurement command.
+
+## 3D, drawing, and curves
+
+`Scene3D` projects meshes to FrameForge polygons through one named pipeline.
+
+```python
+from frameforge_sdk import Camera, Scene3D, Vec3
+
+part = Scene3D().extrude([[0, 0], [3, 0], [3, 1], [1, 1], [1, 3], [0, 3]], 1.2)
+cam = Camera(eye=Vec3(5.5, 4.5, 6.0), target=Vec3(1.4, 1.4, 0.6))
+
+# Shaded solid. `depth_sort="newell"` splits penetrating / cyclically
+# overlapping faces, which mean-depth ordering cannot resolve.
+solid = part.render(box=[0, 0, 300, 300], camera=cam,
+                    shading="gouraud", depth_sort="newell")
+
+# The same part as an engineering drawing: occluded edges dashed.
+drawing = part.wireframe(box=[0, 0, 300, 300], camera=cam, hidden="dash")
+```
+
+**Shading modes.** `none`; `flat` (alias `lambert`) one Lambert value per face;
+`smooth` averaged vertex normals, still per-face; `phong` Blinn-Phong, also
+per-face; `gouraud` the only mode that *interpolates* — a per-face linear
+gradient over the vertex intensities, exact on a triangle.
+
+**Exact conics.** A polynomial Bézier cannot be a circle, which is why
+`quarter_circle_kappa()` exists. A rational quadratic can:
+
+```python
+from frameforge_sdk import circular_arc, fit_cubic, nurbs_surface
+
+arc = circular_arc(radius=1.0, sweep_angle=90.0)   # on the circle, every t
+cyl = nurbs_surface.cylinder(radius=1.0, height=2.0)
+curves = fit_cubic(sampled_points, tolerance=0.5)  # points back into curves
+```
+
+**Broad phase.** `AABBTree` and `Quadtree` answer "what could possibly touch
+this?" — used internally by hidden-line removal and `fill_regions`, and
+available directly.
+
+### Showcase
+
+One runnable document per capability, drawing before and after side by side:
+
+```bash
+python -m examples.showcase           # out/showcase/*.fg.yaml (+ *.svg)
+python -m examples.showcase --no-svg  # documents only, no engine needed
+```
+
+The SVG step needs the engine (`uv sync --all-groups`); the SDK itself never
+renders.
 
 ## Provenance
 
-Every module under `src/frameforge_sdk/` is extracted verbatim from the
+`src/frameforge_sdk/` began as a verbatim extraction from the
 [frameforge](https://github.com/pedroanisio/frameforge) monorepo by
-`tooling/extract_sdk.py`, with four declared rewires (contract source, package
-identity, the font-metrics port, and the dropped render surface).
-`tests/test_extraction_fidelity.py` asserts the copy still matches upstream, so
-this package cannot silently drift from the engine it was cut from.
+`tooling/extract_sdk.py`, with six declared rewires (contract source, package
+identity, the font-metrics port, the dropped render surface, the SDK-owned
+exports, and the `author.py` authoring-error wiring).
 
-To re-sync after upstream changes:
-
-```bash
-make extract        # re-derive src/frameforge_sdk from the monorepo
-make extract-check  # GATE: fail if the committed tree drifted
-```
+> **This repository is now the source of truth.** The monorepo has deleted its
+> `src/frameforge/sdk/`, so `make extract` and `make extract-check` have no
+> upstream to read and exit with an error, and the four `@needs_monorepo` tests
+> in `tests/test_extraction_fidelity.py` skip. Edit `src/` here.
+>
+> One thing that script still governs: it ends with `shutil.rmtree(DEST)`, so a
+> module authored here and absent from its `SDK_OWNED` set would be deleted if a
+> checkout were ever restored. Add new repository-owned modules to that set.
+>
+> The *seam* tests in that file still run and are the real guard: they assert
+> that no module imports the engine at module level, that the render surface has
+> not crept back in, that the contract comes from `frameforge-api`, and that the
+> third-party dependency set is exactly what `pyproject.toml` declares.
+> `tooling/extract_sdk.py` is retained for history and is stale.
 
 ## Licence
 

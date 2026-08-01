@@ -24,8 +24,8 @@ Measured on the monorepo at extraction time: 60 modules, of which exactly one
 (`model`, `uml/_v2`) and one port (`metrics`). Everything else is pure
 `pydantic` + `pyyaml` + stdlib.
 
-THE FOUR REWIRES
-----------------
+THE REWIRES
+-----------
 1. `frameforge.sdk`  -> `frameforge_sdk`            (package identity, all files)
 2. `model.py`        -> the contract comes from `frameforge_api`, not from a
                         sibling module inside a monorepo
@@ -36,7 +36,17 @@ THE FOUR REWIRES
                         degrades to the `avg` estimate when it is absent —
                         byte-identical to upstream without fontTools installed
 5. `__init__.py`     -> the 14 names `conform` re-exported are dropped from the
-                        imports and from `__all__`
+                        imports and from `__all__`; the SDK-owned modules are
+                        imported and exported in their place
+6. `author.py`       -> `build`/`build_dict` are wrapped so a contract rejection
+                        carries its authoring site (`explain.explained`), and
+                        `define_target` gains the `output=`/`**fields`
+                        passthrough every other builder already had
+
+WHAT THIS REPOSITORY OWNS
+-------------------------
+`SDK_OWNED` (below) lists modules authored HERE rather than extracted. They are
+a deliberate divergence from the monorepo; the constant documents the cost.
 
 Usage:
     python tooling/extract_sdk.py [--repo PATH] [--check]
@@ -67,6 +77,26 @@ EXCLUDE = {"conform.py"}
 #: not to compare them against a monorepo original.
 GENERATED = {"_metrics_port.py"}
 
+#: Modules this REPOSITORY owns: authored here, kept as ordinary source files
+#: under `src/frameforge_sdk/`, and carried through extraction untouched.
+#:
+#: They are not in `GENERATED` (whose content is a string constant in this
+#: script) because they are large enough that a string constant would put real
+#: code beyond the reach of ruff, mypy and a diff. `build()` reads them back
+#: from the package, so for these files `--check` asserts presence rather than
+#: content — the honest guarantee, since there is no upstream to compare to.
+#:
+#: WHY THIS MATTERS EVEN THOUGH THIS SCRIPT IS STALE. The monorepo has deleted
+#: its `src/frameforge/sdk/`, so this repository is now the source of truth and
+#: `make extract` has nothing to read (see README, "Provenance"). But `main()`
+#: still does `shutil.rmtree(DEST)` before writing, so if a checkout is ever
+#: restored, anything not in `tree` is destroyed rather than merely reported.
+#: Listing a repository-owned module here is what makes it survive that.
+#:
+#: Modules authored here that are NOT listed will be deleted by a future
+#: `make extract`. If you add one, add it here in the same commit.
+SDK_OWNED = {"explain.py", "fieldsets.py"}
+
 # --------------------------------------------------------------------------- #
 #  The port: real font metrics, optional, degrading exactly as upstream does   #
 # --------------------------------------------------------------------------- #
@@ -95,7 +125,7 @@ from __future__ import annotations
 
 try:  # frameforge-sdk[metrics]
     from frameforge_fonts import metrics as _impl  # type: ignore[attr-defined]
-except ImportError:  # pragma: no cover - exercised by the absent-extra branch
+except Exception:  # pragma: no cover - absent OR broken optional backend
     _impl = None
 
 __all__ = ["available", "real_metrics_enabled", "measure_text", "resolve_font_file"]
@@ -175,6 +205,104 @@ _SVG_INGEST = (
 )
 
 
+#: `build`/`build_dict` are the two places holding BOTH the document and its
+#: provenance map at the moment the contract rejects it, so they are where an
+#: authoring site can still be attached to the error. Decorating is a one-line
+#: insertion per method; rewriting either body would make this script a fork.
+_EXPLAINED_IMPORT = (
+    "from frameforge_sdk.expand import ExpandOptions, expand\n",
+    "from frameforge_sdk.expand import ExpandOptions, expand\n"
+    "from frameforge_sdk.explain import explained\n",
+)
+
+_EXPLAINED_METHODS = (
+    "    def build_dict(self, *, expand_reuse: bool = True) -> dict[str, Any]:\n",
+    "    def build(self, *, expand_reuse: bool = True):\n",
+)
+
+#: `RenderOutput` sits at `targets[].output`, and `define_target` had neither an
+#: `output=` parameter nor the `**fields` escape every other builder ends in —
+#: so the whole prepress surface (crop marks, bleed, ICC profile, dpi) could not
+#: be authored through the builder at all. This adds the passthrough, in the
+#: shape `page`/`master`/`flow`/`section` already use.
+_TARGET_OUTPUT_SIGNATURE = (
+    "        padding_delta: float | None = None,\n    ) -> Handle:\n",
+    "        padding_delta: float | None = None,\n"
+    "        output: dict[str, Any] | None = None,\n"
+    "        **fields: Any,\n    ) -> Handle:\n",
+)
+
+_TARGET_OUTPUT_BODY = (
+    '        if adj:\n            target["adjustments"] = adj\n'
+    '        self._doc.setdefault("targets", []).append(target)\n',
+    '        if adj:\n            target["adjustments"] = adj\n'
+    '        if output is not None:\n'
+    '            target["output"] = _coerce_handles(output)\n'
+    '        target.update(_coerce_handles(fields))\n'
+    '        self._doc.setdefault("targets", []).append(target)\n',
+)
+
+#: What `SDK_OWNED` must add to the package root, since upstream's `__init__`
+#: has never heard of these modules.
+SDK_OWNED_IMPORTS = (
+    "from frameforge_sdk.explain import (\n"
+    "    ExplainedError,\n"
+    "    FieldProblem,\n"
+    "    explain_validation_error,\n"
+    ")\n",
+    "from frameforge_sdk.fieldsets import (\n"
+    "    flow_fields,\n"
+    "    named_keys,\n"
+    "    object_fields,\n"
+    "    render_output,\n"
+    "    rendering_contract,\n"
+    ")\n",
+)
+
+SDK_OWNED_EXPORTS = [
+    "ExplainedError", "FieldProblem", "explain_validation_error",
+    "flow_fields", "named_keys", "object_fields", "render_output",
+    "rendering_contract",
+]
+
+
+def add_sdk_owned_exports(text: str) -> str:
+    """Import the SDK-owned modules from the package root and export them.
+
+    Names go into `__all__` at their ASCII position among the same case class,
+    which is the order the list is already kept in; appending instead would
+    leave a ragged tail that the next hand edit has to step around.
+    """
+    for block in SDK_OWNED_IMPORTS:
+        anchor = "from frameforge_sdk.figure import (\n"
+        # Idempotent on purpose: `tests/test_extraction_fidelity.py` applies this
+        # to the already-rewritten committed file to prove the rule is stable,
+        # and a second pass must not duplicate the import block.
+        if block not in text and anchor in text:
+            text = text.replace(anchor, block + anchor, 1)
+
+    lines = text.splitlines(keepends=True)
+    try:
+        start = next(i for i, line in enumerate(lines) if line.startswith("__all__ = ["))
+        end = next(i for i in range(start, len(lines)) if lines[i].rstrip() == "]")
+    except StopIteration:
+        return text
+
+    names = [line.strip().strip('",') for line in lines[start + 1:end]]
+    for name in SDK_OWNED_EXPORTS:
+        if name in names:
+            continue
+        for i, existing in enumerate(names):
+            if existing.islower() == name.islower() and existing > name:
+                names.insert(i, name)
+                break
+        else:
+            names.append(name)
+
+    rebuilt = [f'    "{n}",\n' for n in names]
+    return "".join(lines[:start + 1] + rebuilt + lines[end:])
+
+
 def rewrite(rel: str, text: str) -> tuple[str, list[str]]:
     """Apply the extraction rewrites to one module; return (text, notes)."""
     notes: list[str] = []
@@ -210,9 +338,25 @@ def rewrite(rel: str, text: str) -> tuple[str, list[str]]:
         text = text.replace(*_SVG_INGEST)
         notes.append("svg ingest -> actionable ImportError")
 
+    if rel == "author.py":
+        for before, after in (_EXPLAINED_IMPORT, _TARGET_OUTPUT_SIGNATURE, _TARGET_OUTPUT_BODY):
+            if before not in text:
+                raise SystemExit(
+                    "author.py no longer matches the text this rewrite targets "
+                    f"({before.strip().splitlines()[0]!r}) — the builder moved "
+                    "upstream; update extract_sdk.py deliberately")
+            text = text.replace(before, after, 1)
+        for signature in _EXPLAINED_METHODS:
+            if signature not in text:
+                raise SystemExit(f"author.py no longer defines {signature.strip()!r}")
+            text = text.replace(signature, "    @explained\n" + signature, 1)
+        notes.append("build/build_dict -> explained; define_target -> output/**fields")
+
     if rel == "__init__.py":
         text, dropped = drop_conform(text)
         notes.append(f"dropped {dropped} conform re-export(s)")
+        text = add_sdk_owned_exports(text)
+        notes.append(f"exported {len(SDK_OWNED_EXPORTS)} SDK-owned name(s)")
 
     # Package identity, last, so the rules above can match upstream spellings.
     before = text
@@ -261,6 +405,14 @@ def build(repo: Path) -> dict[str, str]:
         text, _notes = rewrite(rel, path.read_text(encoding="utf-8"))
         out[rel] = text
     out["_metrics_port.py"] = METRICS_PORT
+    for rel in sorted(SDK_OWNED):
+        owned = DEST / rel
+        if not owned.is_file():
+            raise SystemExit(
+                f"{rel} is declared in SDK_OWNED but missing from {DEST} — it is "
+                f"authored in this repository, so nothing can regenerate it; "
+                f"restore it from git rather than re-running the extractor")
+        out[rel] = owned.read_text(encoding="utf-8")
     py_typed = src / "py.typed"
     out["py.typed"] = py_typed.read_text(encoding="utf-8") if py_typed.is_file() else ""
     return out

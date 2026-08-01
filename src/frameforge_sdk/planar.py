@@ -459,8 +459,16 @@ def fill_regions(shapes: Sequence[Sequence[Sequence[float]]],
         raise ValueError(f"fill_regions is scoped to ≤{max_shapes} shapes")
     faces: list[list[Ring]] = []
     n = len(rings)
+    # Broad phase (FoCG ch. 12): index the shapes' bounds so a subset containing
+    # any two shapes that cannot touch is skipped before its exponential
+    # intersection is attempted. Disjoint bounds imply an empty intersection, so
+    # this prunes work WITHOUT changing a single returned face.
+    _disjoint = _disjoint_pairs(rings)
     for mask in range(1, 2 ** n):
-        inside = [rings[i] for i in range(n) if mask >> i & 1]
+        members = [i for i in range(n) if mask >> i & 1]
+        if any((a, b) in _disjoint for k, a in enumerate(members) for b in members[k + 1:]):
+            continue
+        inside = [rings[i] for i in members]
         outside = [rings[i] for i in range(n) if not mask >> i & 1]
         atom = [inside[0]]
         for shp in inside[1:]:
@@ -589,3 +597,35 @@ def extend_segment(a0: Pt, a1: Pt, b0: Pt, b1: Pt) -> "tuple[Pt, Pt]":
     the intent (prolong vs cut) is what a reader needs to know.
     """
     return trim_segment(a0, a1, b0, b1)
+
+
+def _ring_bounds(ring: Ring) -> tuple[float, float, float, float]:
+    xs = [p[0] for p in ring]
+    ys = [p[1] for p in ring]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _disjoint_pairs(shapes: Sequence[Ring]) -> set[tuple[int, int]]:
+    """Index pairs whose BOUNDS cannot overlap, via an `AABBTree` broad phase.
+
+    A broad phase may return false positives but never false negatives, so the
+    pairs reported here are provably non-intersecting and the exact result of
+    `fill_regions` is unchanged.
+    """
+    from frameforge_sdk.spatial import AABBTree
+
+    boxes = {}
+    tree = AABBTree()
+    for i, ring in enumerate(shapes):
+        if not ring:
+            continue
+        box = _ring_bounds(ring)
+        boxes[i] = box
+        tree.insert(i, box)
+    touching = {frozenset(pair) for pair in tree.pairs()}
+    out: set[tuple[int, int]] = set()
+    for a in boxes:
+        for b in boxes:
+            if a < b and frozenset((a, b)) not in touching:
+                out.add((a, b))
+    return out

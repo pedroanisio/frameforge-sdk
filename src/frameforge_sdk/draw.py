@@ -5,7 +5,29 @@ from dataclasses import dataclass, field
 import math
 from typing import Callable, Iterable, Literal, Sequence
 
-from frameforge_sdk.geometry import Camera, Mat4, Path, Vec2, Vec3, window_to_viewport
+from frameforge_sdk.geometry import (
+    Camera,
+    Mat4,
+    Path,
+    Vec2,
+    Vec3,
+    ViewingPipeline,
+    clip_polygon_near,
+    depth_key_average,
+    depth_key_from_homogeneous,
+    is_back_face,
+    window_to_viewport,
+)
+
+# The pipeline stages live in `geometry` and are SHARED, not copied. Before v1.1
+# `draw` carried private near-clip / cull / depth-key implementations while
+# `geometry.ViewingPipeline` carried weaker ones, and the two drifted apart —
+# the exported pipeline was the broken one. These aliases keep the old private
+# spellings working while making the identity checkable (and tested).
+_clip_near_polygon = clip_polygon_near
+_is_back_face = is_back_face
+_avg_z = depth_key_average
+_avg_z_h = depth_key_from_homogeneous
 
 Scale = str | Callable[[float], float] | dict
 
@@ -159,10 +181,67 @@ class Scene3D:
                 )
         return self
 
+    def _pipeline(
+        self,
+        camera: "Mat4 | Camera | None",
+        pipeline: "ViewingPipeline | None",
+        box: Sequence[float],
+    ) -> ViewingPipeline:
+        """Resolve the ONE pipeline this render will use (B1/B2).
+
+        `camera` and `pipeline` are mutually exclusive: a `ViewingPipeline`
+        already carries a camera and a viewport, so accepting both would mean
+        silently choosing which one wins.
+        """
+        if pipeline is not None:
+            if camera is not None:
+                raise ValueError(
+                    "pass either `camera` or `pipeline`, not both — a "
+                    "ViewingPipeline already carries its own camera and box")
+            return pipeline
+        return ViewingPipeline(camera=camera if camera is not None else Mat4.isometric(),
+                               box=list(box))
+
+    def _project_faces(
+        self,
+        vp: ViewingPipeline,
+        *,
+        near_clip: bool,
+        cull_backfaces: bool,
+        intensities: Sequence[object],
+    ) -> list[tuple[list[Vec2], float, dict[str, object], object, list[Vec3]]]:
+        """Clip → project → cull, through the shared pipeline stages.
+
+        By default a face with any vertex at/behind the near plane is dropped
+        whole (`try_project` returns None) rather than crashing or
+        mirror-flipping. With `near_clip=True` it is instead Sutherland-Hodgman
+        clipped at that plane and its front portion kept. Fully-in-front faces
+        project identically either way, so existing goldens are unchanged.
+        """
+        matrix = vp.matrix()
+        out = []
+        for (face, style), intensity in zip(self.faces, intensities):
+            if near_clip:
+                clipped = clip_polygon_near(matrix, face)
+                if clipped is None:
+                    continue  # nothing survives in front of the near plane
+                pts, zkey = clipped
+            else:
+                maybe = [matrix.try_project(p) for p in face]
+                if any(q is None for q in maybe):
+                    continue  # near-plane cull (default)
+                pts = [q for q in maybe if q is not None]
+                zkey = depth_key_average(matrix, face)
+            if cull_backfaces and is_back_face(pts):
+                continue  # back-face removal (G3, opt-in)
+            out.append((pts, zkey, style, intensity, list(face)))
+        return out
+
     def render(
         self,
         *,
         camera: Mat4 | Camera | None = None,
+        pipeline: "ViewingPipeline | None" = None,
         box: Sequence[float],
         fill: str = "#ddd",
         stroke: str = "#333",
@@ -170,77 +249,64 @@ class Scene3D:
         light: Vec3 | Sequence[float] = Vec3(-0.35, -0.65, 0.8),
         ambient: float = 0.38,
         diffuse: float = 0.62,
-        shading: Literal["none", "lambert", "gouraud", "phong"] = "none",
+        shading: Literal[
+            "none", "flat", "lambert", "smooth", "gouraud", "phong"] = "none",
         specular: float = 0.35,
         shininess: float = 16.0,
         cull_backfaces: bool = False,
         near_clip: bool = False,
+        depth_sort: Literal["average", "newell", "none"] = "average",
         id: str | None = None,
     ) -> dict[str, object]:
-        if camera is None:
-            matrix = Mat4.isometric()
-        elif isinstance(camera, Camera):
-            matrix = camera.matrix()
-        else:
-            matrix = camera
+        """Project the scene to a FrameForge group of filled polygons.
+
+        **Shading.** ``"none"`` leaves fills alone. ``"flat"`` (alias
+        ``"lambert"``) is one Lambert intensity per face. ``"smooth"`` averages
+        the adjoining face normals at each vertex and then averages those back to
+        one intensity per face — smoother than flat, still **per-face**.
+        ``"phong"`` adds a Blinn-Phong specular term, also **per-face**.
+        ``"gouraud"`` is the only mode that INTERPOLATES: it fits the per-vertex
+        intensities with a linear gradient across the face, which on a triangle
+        is exact. See :func:`face_vertex_intensities`.
+
+        **Depth.** ``depth_sort="average"`` (default) orders faces by mean
+        projected depth — cheap, and wrong for penetrating or cyclically
+        overlapping faces. ``"newell"`` runs Newell's algorithm, splitting faces
+        where no ordering exists. ``"none"`` paints in authoring order.
+        """
+        vp = self._pipeline(camera, pipeline, box)
+        cam = vp.camera
         # View direction toward the camera, for the B6 Phong specular term; the
         # orthographic/isometric path has no eye, so default to a +z headlight.
-        view_dir = (camera.eye - camera.target) if isinstance(camera, Camera) else Vec3(0.0, 0.0, 1.0)
-        lit_faces = _face_lighting(
+        view_dir = (cam.eye - cam.target) if isinstance(cam, Camera) else Vec3(0.0, 0.0, 1.0)
+        per_vertex = _face_vertex_lighting(
             self.faces, light, ambient=ambient, diffuse=diffuse, shading=shading,
             view=view_dir, specular=specular, shininess=shininess,
         )
-        # B2: robust projection with a near-plane stage (G1/G2). By default a face
-        # with any vertex at/behind the near plane (w <= near_eps) is dropped whole
-        # (`try_project` returns None) rather than crashing or mirror-flipping.
-        # With `near_clip=True` (G4) the face is instead Sutherland–Hodgman-clipped
-        # at that plane and its front portion kept. Fully-in-front faces project
-        # identically either way, so existing goldens are unchanged.
-        projected = []
-        for (face, style), intensity in zip(self.faces, lit_faces):
-            if near_clip:
-                clipped = _clip_near(matrix, face)
-                if clipped is None:
-                    continue  # nothing survives in front of the near plane
-                pts, zkey = clipped
-            else:
-                pts = [matrix.try_project(p) for p in face]
-                if any(q is None for q in pts):
-                    continue  # near-plane cull (default)
-                zkey = _avg_z(matrix, face)
-            if cull_backfaces and _is_back_face(pts):
-                continue  # back-face removal (G3, opt-in)
-            projected.append((pts, zkey, style, intensity))
-        all_points = [p for face, _z, _style, _intensity in projected for p in face]
-        # Children are positioned LOCAL to the returned group's box: a renderer
-        # translates a group's children by its box origin, so baking the box origin
-        # (bx, by) into the points here as well would offset every face twice and
-        # push the projection off-canvas. Only the box *extent* scales the fit.
+        lit_faces = [_collapse(v) for v in per_vertex]
+
+        projected = self._project_faces(
+            vp, near_clip=near_clip, cull_backfaces=cull_backfaces,
+            intensities=list(zip(lit_faces, per_vertex)))
+
+        if depth_sort == "newell":
+            projected = _newell_sort(projected, vp)
+        elif depth_sort == "average":
+            projected = sorted(projected, key=lambda item: item[1])
+        elif depth_sort != "none":
+            raise ValueError(f"unsupported depth_sort: {depth_sort!r}")
+
+        fitted = vp.fit([item[0] for item in projected])
         bw, bh = float(box[2]), float(box[3])
-        if not all_points:
+        if not fitted or not any(fitted):
             children: list[dict[str, object]] = []
         else:
-            min_x = min(p.x for p in all_points)
-            max_x = max(p.x for p in all_points)
-            min_y = min(p.y for p in all_points)
-            max_y = max(p.y for p in all_points)
-            # B1: the isotropic window→viewport fit scale now comes from the named
-            # pipeline primitive (sdk.geometry.window_to_viewport) — a single source
-            # of truth for the fit, not a second hand-rolled copy of the same
-            # min-of-ratios math. Output-preserving: window_to_viewport(uniform=True)
-            # returns Mat3.a == min(bw/ww, bh/wh), bit-identical to the former inline
-            # expression, so the centring (ox/oy) and per-point mapping are unchanged
-            # and existing goldens are byte-for-byte unmoved. The box *origin* stays
-            # local — children are translated by the group box downstream.
-            window = [min_x, min_y, max(max_x - min_x, 1e-9), max(max_y - min_y, 1e-9)]
-            scale = window_to_viewport(window, [0.0, 0.0, bw, bh], uniform=True).a
-            ox = (bw - (max_x - min_x) * scale) / 2
-            oy = (bh - (max_y - min_y) * scale) / 2
             children = []
             base_material = material or Material(fill=fill, stroke=stroke)
-            for face, _z, face_style, intensity in sorted(projected, key=lambda item: item[1]):
+            for (face, _z, face_style, intensity, _world), placed in zip(projected, fitted):
+                flat_intensity, vertex_intensities = intensity
                 style = dict(face_style)
-                points = [[ox + (p.x - min_x) * scale, oy + (p.y - min_y) * scale] for p in face]
+                points = [[p.x, p.y] for p in placed]
                 # Canonical closed polyline — not the deprecated 'polygon' alias.
                 face_material = style.pop("material", base_material)
                 if isinstance(face_material, Material):
@@ -251,8 +317,89 @@ class Scene3D:
                 obj.update(material_style)
                 obj.update(style)
                 if shading != "none" and isinstance(obj.get("fill"), str):
-                    obj["fill"] = _shade_color(str(obj["fill"]), intensity)
+                    obj["fill"] = _shade_paint(
+                        str(obj["fill"]), flat_intensity, vertex_intensities,
+                        placed, interpolate=(shading == "gouraud"))
                 children.append(obj)
+        group: dict[str, object] = {"type": "group", "box": list(box), "children": children}
+        if id is not None:
+            group["id"] = id
+        return group
+
+    def wireframe(
+        self,
+        *,
+        camera: Mat4 | Camera | None = None,
+        pipeline: "ViewingPipeline | None" = None,
+        box: Sequence[float],
+        hidden: Literal["omit", "dash", "show"] = "omit",
+        stroke: str = "#333",
+        stroke_width: float | None = None,
+        dasharray: str = "3 3",
+        near_clip: bool = True,
+        id: str | None = None,
+    ) -> dict[str, object]:
+        """Render the scene as a LINE DRAWING with hidden-line removal.
+
+        This is the engineering-drawing counterpart to :meth:`render`. Painting
+        opaque faces in depth order hides what is behind them, but an engineering
+        view is a wireframe: every edge is drawn, and the ones an opaque face
+        covers are either dropped (``hidden="omit"``) or dashed
+        (``hidden="dash"``, the drafting convention). ``hidden="show"`` is a
+        plain wireframe with no occlusion testing.
+
+        Each edge is clipped in SCREEN space against every face that covers it
+        and lies in front of it, so a partially occluded edge is split into its
+        visible pieces rather than being kept or dropped whole. Faces are indexed
+        in an :class:`~frameforge_sdk.AABBTree` first, so the test is
+        broad-phased rather than every-edge-against-every-face.
+        """
+        if hidden not in ("omit", "dash", "show"):
+            raise ValueError(
+                f"unsupported hidden-line mode: {hidden!r} (omit | dash | show)")
+        vp = self._pipeline(camera, pipeline, box)
+        projected = self._project_faces(
+            vp, near_clip=near_clip, cull_backfaces=False,
+            intensities=[None] * len(self.faces))
+        fitted = vp.fit([item[0] for item in projected])
+
+        faces2d = [
+            {"pts": placed, "depth": item[1], "style": item[2]}
+            for item, placed in zip(projected, fitted)
+        ]
+        children: list[dict[str, object]] = []
+        for index, face in enumerate(faces2d):
+            pts = face["pts"]
+            face_id = face["style"].get("id")
+            part = 0
+            for a, b in zip(pts, list(pts[1:]) + [pts[0]]):
+                spans = ([(a, b)] if hidden == "show"
+                         else _visible_spans(a, b, face["depth"], faces2d, index))
+                hidden_spans = ([] if hidden == "show"
+                                else _complement_spans(a, b, spans))
+                emit = list(spans) if hidden != "dash" else list(spans) + list(hidden_spans)
+                for start, end in emit:
+                    seg: dict[str, object] = {
+                        "type": "polyline",
+                        "points": [[start.x, start.y], [end.x, end.y]],
+                        "fill": "none",
+                        "stroke": stroke,
+                    }
+                    # The contract keeps stroke GEOMETRY (width, dash, cap) in the
+                    # inline `stroke_style` bundle; only the paint itself is a
+                    # bare `stroke` field. Emitting `stroke_width` at the top
+                    # level is rejected by the model.
+                    geometry: dict[str, object] = {}
+                    if stroke_width is not None:
+                        geometry["stroke_width"] = stroke_width
+                    if hidden == "dash" and (start, end) in hidden_spans:
+                        geometry["stroke_dasharray"] = dasharray
+                    if geometry:
+                        seg["stroke_style"] = geometry
+                    if face_id is not None:
+                        seg["id"] = f"{face_id}-{part}"
+                        part += 1
+                    children.append(seg)
         group: dict[str, object] = {"type": "group", "box": list(box), "children": children}
         if id is not None:
             group["id"] = id
@@ -379,6 +526,8 @@ def multiview(
     gap: float = 8.0,
     labels: bool = True,
     label_size: float = 10.0,
+    wireframe: bool = False,
+    hidden: str = "dash",
     **render_kw: object,
 ) -> dict[str, object]:
     """Render a :class:`Scene3D` as an engineering **orthographic multiview** — a
@@ -387,7 +536,13 @@ def multiview(
     Each panel projects the scene through a pure-rotation camera, and ``Scene3D``'s
     projection drops depth without a perspective divide, so the views are true
     orthographic projections. ``render_kw`` (fill/stroke/shading/light/…) pass
-    through to each :meth:`Scene3D.render`."""
+    through to each :meth:`Scene3D.render`.
+
+    ``wireframe=True`` draws each panel as a LINE drawing through
+    :meth:`Scene3D.wireframe` instead of as shaded faces, with ``hidden``
+    selecting the drafting convention for occluded edges (``"dash"`` by default,
+    which is what an engineering drawing expects). This is the combination the
+    multiview grid exists for."""
     bx, by, bw, bh = (float(v) for v in box[:4])
     n = len(views)
     cols = max(1, min(int(cols), n))
@@ -406,7 +561,12 @@ def multiview(
             children.append({"type": "text", "box": [px, py, pw, lh], "text": view,
                              "style": {"size": label_size, "color": "#475569", "align": "left"}})
         # the scene renders below the label band so the two never overlap
-        children.append(scene.render(camera=cam(), box=[px, py + lh, pw, max(ph - lh, 1.0)], **render_kw))
+        panel_box = [px, py + lh, pw, max(ph - lh, 1.0)]
+        if wireframe:
+            children.append(scene.wireframe(
+                camera=cam(), box=panel_box, hidden=hidden, **render_kw))  # type: ignore[arg-type]
+        else:
+            children.append(scene.render(camera=cam(), box=panel_box, **render_kw))
     return {"type": "group", "children": children}
 
 
@@ -456,130 +616,230 @@ def _v3(value: Sequence[float] | Vec3) -> Vec3:
     return Vec3(float(value[0]), float(value[1]), float(value[2]))
 
 
-def _is_back_face(pts: Sequence[Vec2]) -> bool:
-    """Screen-space back-face test (B2/G3): a face whose PROJECTED polygon winds
-    clockwise — signed shoelace area < 0 in FrameForge's Y-down page space — faces
-    away from the camera. Degenerate faces (< 3 points) are never culled."""
-    n = len(pts)
-    if n < 3:
-        return False
-    area = sum(pts[i].x * pts[(i + 1) % n].y - pts[(i + 1) % n].x * pts[i].y for i in range(n)) / 2.0
-    return area < 0.0
+
+def _vertex_normals(
+    faces: Sequence[tuple[list[Vec3], dict[str, object]]],
+) -> dict[tuple[float, float, float], Vec3]:
+    """Accumulate adjoining face normals at each shared vertex."""
+    normals: dict[tuple[float, float, float], Vec3] = {}
+    for face, _style in faces:
+        normal = _face_normal(face)
+        for point in face:
+            key = point.tuple()
+            normals[key] = normals.get(key, Vec3(0.0, 0.0, 0.0)) + normal
+    return normals
 
 
-def _avg_z(matrix: Mat4, face: Sequence[Vec3]) -> float:
-    """Painter's-algorithm depth key — LARGER = NEARER for every projection.
+def face_vertex_intensities(
+    faces: Sequence[tuple[list[Vec3], dict[str, object]]],
+    light: Vec3 | Sequence[float] = Vec3(-0.35, -0.65, 0.8),
+    *,
+    ambient: float = 0.38,
+    diffuse: float = 0.62,
+) -> list[list[float]]:
+    """Per-VERTEX Lambert intensities, using averaged adjoining face normals.
 
-    :meth:`Scene3D.render` sorts ascending and paints in that order, so the face
-    closest to the camera must yield the LARGEST key (drawn last, on top).
-
-    The orthographic/isometric path (homogeneous ``w == 1``) already has larger
-    transformed ``z`` = nearer. A real perspective projection inverts that — its
-    NDC depth maps near ``-> -1`` and far ``-> +1`` — so the perspective key is
-    negated to keep one consistent convention. Without this, perspective scenes
-    painted far faces *over* near ones (harmless on a lone heightfield, which
-    barely self-overlaps, but wrong for any solid or separated geometry).
+    This is the input Gouraud shading interpolates between. It is public because
+    it is the only way to check what `Scene3D.render(shading="gouraud")` is
+    interpolating, and because a caller building its own gradient wants it.
     """
-    return _avg_z_h(matrix, [matrix.apply(p) for p in face])
+    light_dir = _normalize(_v3(light))
+    normals = _vertex_normals(faces)
+    return [
+        [_light_intensity(_normalize(normals[p.tuple()]), light_dir, ambient, diffuse)
+         for p in face]
+        for face, _style in faces
+    ]
 
 
-def _avg_z_h(matrix: Mat4, hom: Sequence[Sequence[float]]) -> float:
-    """The painter's depth key of :func:`_avg_z`, computed from already-projected
-    homogeneous vertices ``(x, y, z, w)`` — used by the near-clip path (B2), which
-    has the clipped homogeneous polygon in hand and must not re-apply the matrix."""
-    w_row = matrix.values[3]
-    perspective = (abs(w_row[0]) > 1e-9 or abs(w_row[1]) > 1e-9
-                   or abs(w_row[2]) > 1e-9 or abs(w_row[3] - 1.0) > 1e-9)
-    total = 0.0
-    for v in hom:
-        w = v[3]
-        total += v[2] / w if abs(w) > 1e-12 else v[2]
-    key = total / max(1, len(hom))
-    return -key if perspective else key
-
-
-_NEAR_EPS = 1e-9  # the w >= eps half-space Mat4.try_project keeps in front
-
-
-def _lerp4(a: Sequence[float], b: Sequence[float], t: float) -> tuple[float, float, float, float]:
-    return (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]),
-            a[2] + t * (b[2] - a[2]), a[3] + t * (b[3] - a[3]))
-
-
-def _clip_near(
-    matrix: Mat4, face: Sequence[Vec3], near_eps: float = _NEAR_EPS,
-) -> tuple[list[Vec2], float] | None:
-    """Sutherland–Hodgman clip of ``face`` against the ``w >= near_eps`` half-space
-    in homogeneous clip space (B2, G4), then project. Returns ``(points, depth_key)``
-    for the retained front polygon, or ``None`` if nothing survives. A face wholly
-    in front is returned unchanged — same vertex order, same projected coordinates,
-    same depth — as the default (cull) path, so ``near_clip`` is a safe opt-in."""
-    hom = [matrix.apply(p) for p in face]
-    n = len(hom)
-    kept: list[Sequence[float]] = []
-    for i in range(n):
-        s, e = hom[i - 1], hom[i]           # closed polygon: edge (prev → current)
-        s_in, e_in = s[3] >= near_eps, e[3] >= near_eps
-        if s_in != e_in:                    # the edge crosses the plane → split it
-            denom = e[3] - s[3]
-            t = (near_eps - s[3]) / denom if abs(denom) > 1e-30 else 0.0
-            crossing = _lerp4(s, e, t)
-        if e_in:
-            if not s_in:
-                kept.append(crossing)
-            kept.append(e)
-        elif s_in:
-            kept.append(crossing)
-    if len(kept) < 3:
-        return None
-    pts = [Vec2(v[0] / v[3], v[1] / v[3]) for v in kept]
-    return pts, _avg_z_h(matrix, kept)
-
-
-def _face_lighting(
+def _face_vertex_lighting(
     faces: Sequence[tuple[list[Vec3], dict[str, object]]],
     light: Vec3 | Sequence[float],
     *,
     ambient: float,
     diffuse: float,
-    shading: Literal["none", "lambert", "gouraud", "phong"],
+    shading: str,
     view: Vec3 | Sequence[float] | None = None,
     specular: float = 0.35,
     shininess: float = 16.0,
-) -> list[float]:
+) -> list[list[float]]:
+    """Per-vertex intensities for every face, one list per face.
+
+    Modes that are constant across a face return the same value repeated, so the
+    caller can collapse them with :func:`_collapse` and get exactly the scalar
+    the pre-v1.1 per-face path produced.
+    """
     if shading == "none":
-        return [1.0] * len(faces)
+        return [[1.0] * len(face) for face, _style in faces]
     light_dir = _normalize(_v3(light))
     ambient = max(0.0, min(1.0, ambient))
     diffuse = max(0.0, diffuse)
-    if shading == "lambert":
-        return [_light_intensity(_face_normal(face), light_dir, ambient, diffuse) for face, _style in faces]
+
+    if shading in ("flat", "lambert"):
+        return [[_light_intensity(_face_normal(face), light_dir, ambient, diffuse)] * len(face)
+                for face, _style in faces]
+
     if shading == "phong":
         # Blinn-Phong: diffuse base + a specular highlight along the halfway
         # vector between the light and the viewer (B6). Global light + view, so
-        # the halfway vector is constant across faces.
+        # the halfway vector is constant across faces. Still PER-FACE.
         view_dir = _normalize(_v3(view)) if view is not None else Vec3(0.0, 0.0, 1.0)
         half = _normalize(light_dir + view_dir)
         return [
-            _light_intensity_phong(_face_normal(face), light_dir, half, ambient, diffuse, specular, shininess)
+            [_light_intensity_phong(_face_normal(face), light_dir, half,
+                                    ambient, diffuse, specular, shininess)] * len(face)
             for face, _style in faces
         ]
-    if shading == "gouraud":
-        vertex_normals: dict[tuple[float, float, float], Vec3] = {}
-        for face, _style in faces:
-            normal = _face_normal(face)
-            for point in face:
-                key = point.tuple()
-                vertex_normals[key] = vertex_normals.get(key, Vec3(0.0, 0.0, 0.0)) + normal
-        out = []
-        for face, _style in faces:
-            values = [
-                _light_intensity(_normalize(vertex_normals[p.tuple()]), light_dir, ambient, diffuse)
-                for p in face
-            ]
-            out.append(sum(values) / max(1, len(values)))
-        return out
+
+    if shading in ("smooth", "gouraud"):
+        normals = _vertex_normals(faces)
+        return [
+            [_light_intensity(_normalize(normals[p.tuple()]), light_dir, ambient, diffuse)
+             for p in face]
+            for face, _style in faces
+        ]
+
     raise ValueError(f"unsupported Scene3D shading mode: {shading!r}")
+
+
+def _collapse(values: Sequence[float]) -> float:
+    """One intensity per face — the mean of its vertex intensities.
+
+    For `flat`/`lambert`/`phong` every entry is already the same number, so this
+    is the identity. For `smooth` it reproduces exactly what the pre-v1.1
+    `gouraud` mode emitted (which is why that behaviour now lives under the name
+    `smooth`).
+    """
+    return sum(values) / max(1, len(values))
+
+
+def gouraud_fit_residual(
+    face: Sequence[Vec3],
+    light: Vec3 | Sequence[float] = Vec3(-0.35, -0.65, 0.8),
+    *,
+    ambient: float = 0.38,
+    diffuse: float = 0.62,
+) -> float:
+    """Residual of the linear intensity fit over a face's projected vertices.
+
+    Gouraud interpolation is linear across the face, so the fit is EXACT — zero
+    residual — for a triangle, where three samples determine the plane. A larger
+    polygon that is not planar in intensity carries a real residual, and this
+    reports it rather than hiding it.
+    """
+    intensities = face_vertex_intensities(
+        [(list(face), {})], light, ambient=ambient, diffuse=diffuse)[0]
+    pts = [Vec2(p.x, p.y) for p in face]
+    coeffs = _fit_plane(pts, intensities)
+    if coeffs is None:
+        return 0.0
+    a, b, c = coeffs
+    return max(abs(a * p.x + b * p.y + c - i) for p, i in zip(pts, intensities))
+
+
+def _fit_plane(
+    pts: Sequence[Vec2], values: Sequence[float],
+) -> tuple[float, float, float] | None:
+    """Least-squares fit of ``value ~= a*x + b*y + c``. ``None`` if degenerate."""
+    n = len(pts)
+    if n < 3:
+        return None
+    sx = sum(p.x for p in pts)
+    sy = sum(p.y for p in pts)
+    sxx = sum(p.x * p.x for p in pts)
+    syy = sum(p.y * p.y for p in pts)
+    sxy = sum(p.x * p.y for p in pts)
+    sv = sum(values)
+    sxv = sum(p.x * v for p, v in zip(pts, values))
+    syv = sum(p.y * v for p, v in zip(pts, values))
+    m = [[sxx, sxy, sx], [sxy, syy, sy], [sx, sy, float(n)]]
+    rhs = [sxv, syv, sv]
+    return _solve3(m, rhs)
+
+
+def _solve3(m: list[list[float]], rhs: list[float]) -> tuple[float, float, float] | None:
+    """Gaussian elimination with partial pivoting on a 3x3 system."""
+    a = [row[:] + [r] for row, r in zip(m, rhs)]
+    for col in range(3):
+        pivot = max(range(col, 3), key=lambda r: abs(a[r][col]))
+        if abs(a[pivot][col]) < 1e-12:
+            return None
+        a[col], a[pivot] = a[pivot], a[col]
+        for row in range(3):
+            if row == col:
+                continue
+            factor = a[row][col] / a[col][col]
+            for k in range(col, 4):
+                a[row][k] -= factor * a[col][k]
+    return (a[0][3] / a[0][0], a[1][3] / a[1][1], a[2][3] / a[2][2])
+
+
+def gouraud_gradient(
+    points: Sequence[Vec2], intensities: Sequence[float],
+) -> tuple[list[list[float]], float, float] | None:
+    """The interpolation axis for one face: ``(line, intensity_lo, intensity_hi)``.
+
+    Gouraud shading varies intensity LINEARLY across the face, so the emitted
+    gradient must be the best linear function of position through the vertex
+    intensities — and its axis must span the face's whole extent, because SVG
+    pads a linear gradient beyond its line. Connecting the darkest vertex to the
+    brightest is not enough: on a face wider than that chord, everything past
+    the endpoints clamps to a single colour and the face reads as flat.
+
+    So: fit ``i = a*x + b*y + c``, take ``(a, b)`` as the direction of increasing
+    intensity, project every vertex onto it, and run the axis between the
+    extremes. On a triangle the fit is exact, so the endpoint intensities ARE the
+    minimum and maximum vertex intensities.
+
+    Returns ``None`` when there is nothing to interpolate (a uniform face, a
+    degenerate fit, or fewer than three points).
+    """
+    if len(points) < 3 or len(points) != len(intensities):
+        return None
+    if max(intensities) - min(intensities) < 1e-9:
+        return None
+    fit = _fit_plane(points, intensities)
+    if fit is None:
+        return None
+    a, b, c = fit
+    norm = math.hypot(a, b)
+    if norm < 1e-12:
+        return None
+    dx, dy = a / norm, b / norm
+    projections = [p.x * dx + p.y * dy for p in points]
+    t_lo, t_hi = min(projections), max(projections)
+    if t_hi - t_lo < 1e-9:
+        return None
+    anchor = points[projections.index(t_lo)]
+    base = anchor.x * dx + anchor.y * dy
+    p_lo = Vec2(anchor.x + (t_lo - base) * dx, anchor.y + (t_lo - base) * dy)
+    p_hi = Vec2(anchor.x + (t_hi - base) * dx, anchor.y + (t_hi - base) * dy)
+    i_lo = a * p_lo.x + b * p_lo.y + c
+    i_hi = a * p_hi.x + b * p_hi.y + c
+    return [[p_lo.x, p_lo.y], [p_hi.x, p_hi.y]], i_lo, i_hi
+
+
+def _shade_paint(
+    color: str,
+    flat_intensity: float,
+    vertex_intensities: Sequence[float],
+    points: Sequence[Vec2],
+    *,
+    interpolate: bool,
+) -> object:
+    """The face fill: a shaded colour, or a gradient when Gouraud is asked for."""
+    if not interpolate:
+        return _shade_color(color, flat_intensity)
+    axis = gouraud_gradient(points, vertex_intensities)
+    if axis is None:
+        return _shade_color(color, flat_intensity)   # nothing to interpolate
+    line, i_lo, i_hi = axis
+    from frameforge_sdk.paint import linear_gradient
+
+    return linear_gradient(
+        [(_shade_color(color, i_lo), 0.0), (_shade_color(color, i_hi), 1.0)],
+        line=line,
+    )
 
 
 def _light_intensity(normal: Vec3, light_dir: Vec3, ambient: float, diffuse: float) -> float:
@@ -656,3 +916,314 @@ def _lerp(a: float, b: float, t: float) -> float:
 
 
 __all__ = ["Frame", "Material", "Scene3D"]
+
+
+# --------------------------------------------------------------------------- #
+#  Newell's depth sort (Gap 3) — the painter's algorithm, done properly        #
+#                                                                              #
+#  Harrington 2e names the two cases average-depth sorting cannot handle:      #
+#  "penetrating faces and cyclic overlap". Foley 2e describes the remedy: the  #
+#  algorithm "uses a stack to handle those cases of cyclic overlap in which    #
+#  one polygon is both in front of and behind another" — and where no ordering #
+#  exists at all, it SPLITS a polygon by the other's plane.                    #
+# --------------------------------------------------------------------------- #
+_Projected = tuple[list[Vec2], float, dict[str, object], object, list[Vec3]]
+
+
+def _plane_of(face: Sequence[Vec3]) -> tuple[Vec3, float] | None:
+    """Unit plane normal and offset ``d`` with ``dot(n, p) + d == 0`` on the face."""
+    n = _face_normal(face)
+    if _length(n) < 1e-12:
+        return None
+    return n, -_dot(n, face[0])
+
+
+def _signed(plane: tuple[Vec3, float], p: Vec3) -> float:
+    n, d = plane
+    return _dot(n, p) + d
+
+
+def _viewer_side(
+    plane: "tuple[Vec3, float] | None", face: Sequence[Vec3], matrix: Mat4,
+) -> float:
+    """Which half-space of ``plane`` the viewer occupies: ``+1``, ``-1``, or
+    ``0`` when it cannot be decided.
+
+    Newell's tests 3 and 4 are both "is this polygon on the viewer's side of
+    that plane?", so they need the eye. Rather than requiring a `Camera` (the
+    isometric path has no eye at all), this nudges the face centroid along its
+    own normal and asks the depth key which way got NEARER — which works
+    identically for perspective and orthographic projections.
+    """
+    if plane is None or not face:
+        return 0.0
+    normal, _d = plane
+    cx = sum(p.x for p in face) / len(face)
+    cy = sum(p.y for p in face) / len(face)
+    cz = sum(p.z for p in face) / len(face)
+    centroid = Vec3(cx, cy, cz)
+    eps = 1e-3
+    ahead = Vec3(cx + normal.x * eps, cy + normal.y * eps, cz + normal.z * eps)
+    here = depth_key_average(matrix, [centroid])
+    there = depth_key_average(matrix, [ahead])
+    if abs(there - here) < 1e-15:
+        return 0.0
+    return 1.0 if there > here else -1.0
+
+
+def _extents(pts: Sequence[Vec2]) -> tuple[float, float, float, float]:
+    xs = [p.x for p in pts]
+    ys = [p.y for p in pts]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _extents_disjoint(a: Sequence[Vec2], b: Sequence[Vec2]) -> bool:
+    ax0, ay0, ax1, ay1 = _extents(a)
+    bx0, by0, bx1, by1 = _extents(b)
+    return ax1 < bx0 or bx1 < ax0 or ay1 < by0 or by1 < ay0
+
+
+def _polys_disjoint_2d(a: Sequence[Vec2], b: Sequence[Vec2]) -> bool:
+    """Separating-axis test for two convex projected faces.
+
+    Scene3D's faces are triangles and quads from `mesh`/`extrude`/`revolve`/
+    `parametric_surface`, all convex, so SAT is exact here. A non-convex face
+    only ever makes this answer "not disjoint", which is the conservative side.
+    """
+    for poly in (a, b):
+        n = len(poly)
+        for i in range(n):
+            p, q = poly[i], poly[(i + 1) % n]
+            axis = (-(q.y - p.y), q.x - p.x)
+            length = math.hypot(*axis)
+            if length < 1e-12:
+                continue
+            axis = (axis[0] / length, axis[1] / length)
+            pa = [axis[0] * v.x + axis[1] * v.y for v in a]
+            pb = [axis[0] * v.x + axis[1] * v.y for v in b]
+            if max(pa) < min(pb) - 1e-9 or max(pb) < min(pa) - 1e-9:
+                return True
+    return False
+
+
+def _split_by_plane(
+    face: Sequence[Vec3], plane: tuple[Vec3, float], eps: float = 1e-9,
+) -> tuple[list[Vec3], list[Vec3]]:
+    """Split a polygon by a plane into its front (positive) and back parts."""
+    front: list[Vec3] = []
+    back: list[Vec3] = []
+    n = len(face)
+    for i in range(n):
+        cur, nxt = face[i], face[(i + 1) % n]
+        dc, dn = _signed(plane, cur), _signed(plane, nxt)
+        if dc >= -eps:
+            front.append(cur)
+        if dc <= eps:
+            back.append(cur)
+        if (dc > eps and dn < -eps) or (dc < -eps and dn > eps):
+            t = dc / (dc - dn)
+            cut = Vec3(cur.x + t * (nxt.x - cur.x),
+                       cur.y + t * (nxt.y - cur.y),
+                       cur.z + t * (nxt.z - cur.z))
+            front.append(cut)
+            back.append(cut)
+    return front, back
+
+
+def _newell_sort(projected: list[_Projected], vp: "ViewingPipeline") -> list[_Projected]:
+    """Order faces back-to-front, splitting where no order exists.
+
+    Returns a NEW list in paint order (furthest first). Faces produced by a split
+    inherit the original's style and intensity.
+    """
+    matrix = vp.matrix()
+    items = sorted(projected, key=lambda item: item[1])   # furthest first
+    out: list[_Projected] = []
+    # `deferred` counts how many times a face has been moved to the back of the
+    # queue; the second time is Foley's cycle signal, and we split instead.
+    deferred: dict[int, int] = {}
+    guard = 0
+    limit = 64 * max(1, len(items)) ** 2
+
+    while items:
+        guard += 1
+        if guard > limit:                       # pathological input: stop cleanly
+            out.extend(items)
+            break
+        p = items.pop(0)
+        p_pts, _p_z, _p_style, _p_int, p_world = p
+        p_plane = _plane_of(p_world)
+        p_side = _viewer_side(p_plane, p_world, matrix)
+        conflict = None
+        for q in items:
+            q_pts, _q_z, _q_style, _q_int, q_world = q
+            if _extents_disjoint(p_pts, q_pts):
+                continue                        # tests 1 & 2: screen extents miss
+            # Test 4: Q lies entirely on the VIEWER's side of P's plane, so P is
+            # behind Q and painting P first is right.
+            if p_plane is not None and p_side and all(
+                    p_side * _signed(p_plane, v) >= -1e-9 for v in q_world):
+                continue
+            # Test 3: P lies entirely on the far side of Q's plane from the
+            # viewer — again P is behind.
+            q_plane = _plane_of(q_world)
+            q_side = _viewer_side(q_plane, q_world, matrix)
+            if q_plane is not None and q_side and all(
+                    q_side * _signed(q_plane, v) <= 1e-9 for v in p_world):
+                continue
+            if _polys_disjoint_2d(p_pts, q_pts):
+                continue                        # test 5: projections do not overlap
+            conflict = q
+            break
+
+        if conflict is None:
+            out.append(p)
+            continue
+
+        key = id(p)
+        if deferred.get(key, 0) == 0:
+            deferred[key] = 1
+            items.insert(0, conflict)           # retry with Q first
+            items.remove(conflict) if items.count(conflict) > 1 else None
+            items = [conflict] + [x for x in items if x is not conflict]
+            items.append(p)
+            continue
+
+        # Already deferred once — this is a cycle or a penetration. Split P by
+        # Q's plane and re-queue the halves; each half IS orderable.
+        q_plane = _plane_of(conflict[4])
+        if q_plane is None:
+            out.append(p)
+            continue
+        front, back = _split_by_plane(p_world, q_plane)
+        pieces = [piece for piece in (back, front) if len(piece) >= 3]
+        if len(pieces) < 2:
+            out.append(p)                       # split achieved nothing; emit it
+            continue
+        for piece in pieces:
+            placed = clip_polygon_near(matrix, piece)
+            if placed is None:
+                continue
+            pts, zkey = placed
+            items.append((pts, zkey, p[2], p[3], piece))
+        items.sort(key=lambda item: item[1])
+    return out
+
+
+# --------------------------------------------------------------------------- #
+#  Hidden-line removal (Gap 4)                                                 #
+# --------------------------------------------------------------------------- #
+def _ccw(pts: Sequence[Vec2]) -> list[Vec2]:
+    area = sum(pts[i].x * pts[(i + 1) % len(pts)].y - pts[(i + 1) % len(pts)].x * pts[i].y
+               for i in range(len(pts))) / 2.0
+    return list(pts) if area >= 0 else list(reversed(pts))
+
+
+def _segment_inside_convex(
+    a: Vec2, b: Vec2, poly: Sequence[Vec2],
+) -> tuple[float, float] | None:
+    """Cyrus-Beck: the ``[t0, t1]`` sub-range of segment ``a→b`` inside a convex
+    polygon, or ``None`` when it never enters."""
+    ring = _ccw(poly)
+    t0, t1 = 0.0, 1.0
+    dx, dy = b.x - a.x, b.y - a.y
+    n = len(ring)
+    for i in range(n):
+        p, q = ring[i], ring[(i + 1) % n]
+        # Inward normal for a CCW ring in a Y-down space.
+        nx, ny = (q.y - p.y), -(q.x - p.x)
+        denom = nx * dx + ny * dy
+        dist = nx * (a.x - p.x) + ny * (a.y - p.y)
+        if abs(denom) < 1e-12:
+            if dist > 1e-12:
+                return None                     # parallel and outside
+            continue
+        t = -dist / denom
+        if denom > 0:
+            if t < t1:
+                t1 = t
+        elif t > t0:
+            t0 = t
+        if t0 > t1:
+            return None
+    if t1 - t0 <= 1e-9:
+        return None
+    return max(0.0, t0), min(1.0, t1)
+
+
+def _visible_spans(
+    a: Vec2, b: Vec2, edge_depth: float, faces2d: Sequence[dict], self_index: int,
+) -> list[tuple[Vec2, Vec2]]:
+    """The parts of edge ``a→b`` that no NEARER face covers.
+
+    Faces are indexed in an `AABBTree` so only those whose bounds meet the
+    edge's bounds are tested — the broad phase from Gap 6.
+    """
+    from frameforge_sdk.spatial import AABBTree, bounds_of
+
+    tree: AABBTree = faces2d[0].get("_tree") if faces2d and "_tree" in faces2d[0] else None  # type: ignore[assignment]
+    if tree is None:
+        tree = AABBTree()
+        for i, face in enumerate(faces2d):
+            if face["pts"]:
+                tree.insert(i, bounds_of(face["pts"]))
+        if faces2d:
+            faces2d[0]["_tree"] = tree
+
+    hidden: list[tuple[float, float]] = []
+    edge_box = bounds_of([a, b])
+    for j in tree.query(edge_box):
+        if j == self_index:
+            continue
+        other = faces2d[j]
+        if other["depth"] <= edge_depth + 1e-9:
+            continue                            # not in front of this edge
+        if len(other["pts"]) < 3:
+            continue
+        span = _segment_inside_convex(a, b, other["pts"])
+        if span is not None:
+            hidden.append(span)
+
+    visible = _subtract_spans(hidden)
+    return [(_lerp2(a, b, t0), _lerp2(a, b, t1)) for t0, t1 in visible]
+
+
+def _subtract_spans(hidden: Sequence[tuple[float, float]]) -> list[tuple[float, float]]:
+    """``[0, 1]`` minus the union of ``hidden``."""
+    if not hidden:
+        return [(0.0, 1.0)]
+    merged: list[list[float]] = []
+    for lo, hi in sorted(hidden):
+        if merged and lo <= merged[-1][1] + 1e-9:
+            merged[-1][1] = max(merged[-1][1], hi)
+        else:
+            merged.append([lo, hi])
+    out: list[tuple[float, float]] = []
+    cursor = 0.0
+    for lo, hi in merged:
+        if lo - cursor > 1e-6:
+            out.append((cursor, lo))
+        cursor = max(cursor, hi)
+    if 1.0 - cursor > 1e-6:
+        out.append((cursor, 1.0))
+    return out
+
+
+def _complement_spans(
+    a: Vec2, b: Vec2, visible: Sequence[tuple[Vec2, Vec2]],
+) -> list[tuple[Vec2, Vec2]]:
+    """The hidden remainder of ``a→b`` given its visible pieces."""
+    total = math.hypot(b.x - a.x, b.y - a.y)
+    if total < 1e-12:
+        return []
+
+    def param(p: Vec2) -> float:
+        return math.hypot(p.x - a.x, p.y - a.y) / total
+
+    shown = sorted((param(s), param(e)) for s, e in visible)
+    return [(_lerp2(a, b, t0), _lerp2(a, b, t1))
+            for t0, t1 in _subtract_spans(shown)]
+
+
+def _lerp2(a: Vec2, b: Vec2, t: float) -> Vec2:
+    return Vec2(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y))

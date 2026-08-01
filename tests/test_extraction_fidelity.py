@@ -86,7 +86,10 @@ def test_rewires_are_the_only_engine_differences():
     """Every module that differs from its upstream original does so for a
     declared reason. A silent hand-edit fails here."""
     ex = _extractor()
-    declared = {"model.py", "metrics.py", "io.py", "__init__.py", "uml/_v2.py"}
+    declared = {"model.py", "metrics.py", "io.py", "__init__.py", "uml/_v2.py",
+                # build/build_dict wrapped for authoring-site errors, and
+                # define_target given the output=/**fields passthrough.
+                "author.py"}
     changed = set()
     for path in UPSTREAM.rglob("*.py"):
         if path.name in ex.EXCLUDE or "__pycache__" in path.parts:
@@ -175,3 +178,82 @@ def test_third_party_dependencies_are_all_declared():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+def test_an_optional_backend_that_is_broken_degrades_like_an_absent_one():
+    """`_metrics_port` probes optional accelerators at IMPORT time. It used to
+    catch only ImportError, so an installed-but-BROKEN backend — a half-finished
+    edit in an editable sibling checkout, a bad C extension — raised straight
+    through and took the whole SDK's import down with it.
+
+    The contract of an optional accelerator is "use it if it works". Anything
+    that stops it working must degrade to the per-character estimate, exactly as
+    absence does.
+    """
+    import ast
+
+    source = (SRC / "_metrics_port.py").read_text(encoding="utf-8")
+    load = next(node for node in ast.walk(ast.parse(source))
+                if isinstance(node, ast.FunctionDef) and node.name == "_load")
+    handlers = [h for node in ast.walk(load) if isinstance(node, ast.Try)
+                for h in node.handlers]
+    assert handlers, "the backend probe must be guarded"
+    for handler in handlers:
+        assert isinstance(handler.type, ast.Name) and handler.type.id == "Exception", (
+            "probing an optional backend must not let a broken one escape")
+
+
+# --------------------------------------------------------------------------- #
+#  The SDK-owned rewires, pinned WITHOUT needing a monorepo checkout           #
+# --------------------------------------------------------------------------- #
+# Everything above needs the sibling monorepo and skips without it. These do
+# not: they check the rewrite rules against the committed tree itself, so the
+# rules stay honest on a machine that only has this repository — which is the
+# machine they were written on.
+def test_sdk_owned_modules_are_present_and_declared():
+    ex = _extractor()
+    assert ex.SDK_OWNED, "SDK_OWNED should not be empty while the modules exist"
+    for rel in ex.SDK_OWNED:
+        assert (SRC / rel).is_file(), f"{rel} is declared SDK-owned but missing"
+
+
+def test_the_author_rewrite_reproduces_the_committed_builder():
+    """Reconstruct the pre-rewrite form, re-apply the rules, expect what is
+    committed. This is what `--check` would assert if upstream were here."""
+    ex = _extractor()
+    committed = (SRC / "author.py").read_text(encoding="utf-8")
+
+    upstream = committed.replace("    @explained\n", "")
+    upstream = upstream.replace("from frameforge_sdk.explain import explained\n", "")
+    upstream = upstream.replace(*reversed(ex._TARGET_OUTPUT_SIGNATURE))
+    upstream = upstream.replace(*reversed(ex._TARGET_OUTPUT_BODY))
+    assert upstream != committed, "the reversal did nothing — the rules moved"
+
+    rewritten, notes = ex.rewrite("author.py", upstream)
+    assert rewritten == committed
+    assert any("explained" in note for note in notes)
+
+
+def test_the_author_rewrite_fails_loudly_if_upstream_moves():
+    """A silently skipped rewrite would ship an SDK missing the wiring."""
+    ex = _extractor()
+    with pytest.raises(SystemExit):
+        ex.rewrite("author.py", "def build(self):\n    pass\n")
+
+
+def test_every_sdk_owned_export_reaches_the_package_root():
+    ex = _extractor()
+    committed = (SRC / "__init__.py").read_text(encoding="utf-8")
+    for name in ex.SDK_OWNED_EXPORTS:
+        assert f'"{name}",' in committed, f"{name} missing from __all__"
+        import frameforge_sdk
+
+        assert getattr(frameforge_sdk, name, None) is not None
+
+
+def test_the_export_rewrite_is_idempotent():
+    """It is applied to an already-rewritten file by the test above; a second
+    pass must not duplicate the import block or the `__all__` entries."""
+    ex = _extractor()
+    committed = (SRC / "__init__.py").read_text(encoding="utf-8")
+    assert ex.add_sdk_owned_exports(committed) == committed

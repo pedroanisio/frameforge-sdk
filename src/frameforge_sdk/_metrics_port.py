@@ -46,16 +46,23 @@ def _load():
        degradation, and it is exactly what a "graceful fallback" is good at
        hiding.
     """
+    # Both probes catch Exception, not just ImportError. This module runs at
+    # IMPORT time, and an optional backend that is installed but BROKEN — a
+    # half-finished edit in an editable checkout, a bad C extension, a
+    # SyntaxError in a sibling package — otherwise takes the whole SDK down with
+    # it. The contract of an optional accelerator is "use it if it works", so
+    # anything that stops it working must degrade to the estimate, exactly as
+    # absence does.
     try:
         from frameforge_fonts import metrics as impl  # type: ignore[attr-defined]
         if _is_host_metrics_provider(impl):
             return impl
-    except ImportError:
+    except Exception:
         pass
     try:
         from frameforge_render.infrastructure import font_metrics as impl
         return impl if _is_host_metrics_provider(impl) else None
-    except ImportError:
+    except Exception:
         return None
 
 

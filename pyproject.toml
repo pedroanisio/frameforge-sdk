@@ -64,9 +64,16 @@ Issues = "https://github.com/pedroanisio/frameforge-sdk/issues"
 frameforge-api = { path = "../frameforge-api", editable = true }
 frameforge-fonts = { path = "../frameforge-fonts", editable = true }
 frameforge-vision = { path = "../frameforge-vision", editable = true }
+frameforge-render = { path = "../frameforge-render", editable = true }
 
 [dependency-groups]
 dev = [
+    # DEV ONLY, and deliberately so. The SDK authors documents and does not
+    # render them — that seam is the reason this package exists. The engine is
+    # here purely so `examples/showcase` can rasterise its own output to SVG and
+    # `tests/test_showcase_render.py` can prove the documents actually draw.
+    # It must never appear in [project.dependencies].
+    "frameforge-render>=1.9",
     "mypy>=1.11",
     "pytest>=8",
     "pytest-cov>=5",
@@ -87,6 +94,9 @@ exclude = ["/.venv", "/dist", "/htmlcov", "/.pytest_cache"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+# The repo root, so `tests/test_showcase.py` can import `examples.showcase` and
+# hold the demonstration documents to the same standard as the library.
+pythonpath = ["."]
 
 [tool.ruff]
 line-length = 100

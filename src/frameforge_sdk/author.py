@@ -9,6 +9,7 @@ from typing import Any, Iterator
 
 from frameforge_sdk.clip import normalize_clip
 from frameforge_sdk.expand import ExpandOptions, expand
+from frameforge_sdk.explain import explained
 from frameforge_sdk.geometry import Mat3, Path as _GeomPath, Vec2
 from frameforge_sdk.layout import Box
 from frameforge_sdk.model import HEAD_VERSION, validate_document
@@ -135,6 +136,8 @@ class DocumentBuilder:
         font_scale: float | None = None,
         hide: list[str] | None = None,
         padding_delta: float | None = None,
+        output: dict[str, Any] | None = None,
+        **fields: Any,
     ) -> Handle:
         """Add a render target (multi-canvas output) with optional adjustments.
 
@@ -153,6 +156,9 @@ class DocumentBuilder:
         target: dict[str, Any] = {"name": name, "canvas": _coerce_handles(canvas)}
         if adj:
             target["adjustments"] = adj
+        if output is not None:
+            target["output"] = _coerce_handles(output)
+        target.update(_coerce_handles(fields))
         self._doc.setdefault("targets", []).append(target)
         return Handle("target", name)
 
@@ -275,6 +281,7 @@ class DocumentBuilder:
         yield story
         self.flow(id, master=master, story=story.story(), **fields)
 
+    @explained
     def build_dict(self, *, expand_reuse: bool = True) -> dict[str, Any]:
         if expand_reuse:
             return expand(self._doc, opts=ExpandOptions(pin_assets=False)).document.model_dump(
@@ -284,6 +291,7 @@ class DocumentBuilder:
         validate_document(self._doc)
         return strip_provenance(_coerce_handles(self._doc))
 
+    @explained
     def build(self, *, expand_reuse: bool = True):
         if expand_reuse:
             return expand(self._doc, opts=ExpandOptions(pin_assets=False)).document

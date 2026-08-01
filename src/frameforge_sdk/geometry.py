@@ -305,37 +305,260 @@ class Camera:
 
 @dataclass(frozen=True)
 class ViewingPipeline:
-    """The named viewing pipeline (B1, Harrington ¶43/Ch6/8):
+    """The SDK's ONE viewing pipeline (B1/B2, Harrington ¶43/Ch6/8):
     world → view → projection → **clip** → NDC → viewport.
 
-    ``camera`` supplies the view+projection; ``box`` is the target viewport
-    ``[x, y, w, h]``. :meth:`project` maps world points to fitted page coordinates
-    — the same aspect-preserving fit :class:`Scene3D` uses — after clipping points
-    behind the near plane. It is **output-preserving**: it reproduces the existing
-    render fit without touching the renderer (goldens are unmoved), giving a clean
-    coordinate seam for downstream work. Robust segment near-plane clipping,
-    back-face culling, and depth ordering are B2's job."""
+    ``camera`` is a :class:`Camera` or a bare :class:`Mat4` (the orthographic /
+    isometric path); ``box`` is the target viewport ``[x, y, w, h]``, of which
+    only the *extent* is used — the origin stays local, because a renderer
+    translates a group's children by its own box.
 
-    camera: Camera
+    Every stage is a method here, and :class:`~frameforge_sdk.Scene3D` composes
+    them rather than re-deriving them:
+
+    ==========================  =======================================
+    :meth:`clip_polyline`       Near-plane clip of connected geometry
+    :meth:`clip_polygon`        Near-plane clip of a closed face
+    :meth:`project_polygon`     Clip + project + depth key, in one
+    :meth:`depth_key`           Painter's-algorithm ordering key
+    :meth:`is_back_face`        Screen-space winding cull
+    :meth:`fit`                 Isotropic window → viewport fit
+    ==========================  =======================================
+
+    .. note::
+       Until v1.1 this class dropped any vertex at/behind the near plane. On a
+       *polyline* that silently rewrote the geometry: the survivors were joined
+       by a straight chord the author never drew. :meth:`project` now clips the
+       crossing segment at the plane instead. Pass ``mode="points"`` for the old
+       point-cloud semantics, which are correct only when the input genuinely
+       has no edges.
+    """
+
+    camera: "Camera | Mat4"
     box: Sequence[float]
 
-    def project(self, points: Iterable[Vec3 | Sequence[float]]) -> list[Vec2]:
-        """World points → clipped, projected, box-fitted :class:`Vec2` page
-        coordinates. Points at/behind the near plane are dropped."""
-        cam = self.camera.matrix()
-        projected: list[Vec2] = []
-        for p in points:
-            x, y, _z, w = cam.apply(_v3(p))
-            if w <= 1e-9:  # at or behind the near plane — clipped out
-                continue
-            projected.append(Vec2(x / w, y / w))
-        if not projected:
+    # ---- stages ---------------------------------------------------------- #
+    def matrix(self) -> Mat4:
+        """The combined ``projection @ view`` transform."""
+        return self.camera if isinstance(self.camera, Mat4) else self.camera.matrix()
+
+    def near_plane(self) -> tuple[Vec3, Vec3] | None:
+        """World-space near plane as ``(point, normal)``, or ``None`` for a bare
+        matrix (an orthographic projection has no eye to clip against)."""
+        if isinstance(self.camera, Mat4):
+            return None
+        forward = _normalize3(self.camera.target - self.camera.eye)
+        return self.camera.eye + forward * self.camera.near, forward
+
+    def clip_polyline(self, points: Iterable[Vec3 | Sequence[float]]) -> list[Vec3]:
+        """Clip an OPEN chain against the near plane, cutting crossing segments at
+        the plane. Returns world-space points; a fully visible chain is returned
+        unchanged (identical objects, no float round-trip)."""
+        return self._clip(points, closed=False)
+
+    def clip_polygon(self, face: Iterable[Vec3 | Sequence[float]]) -> list[Vec3]:
+        """Sutherland–Hodgman clip of a CLOSED face against the near plane."""
+        return self._clip(face, closed=True)
+
+    def _clip(self, points: Iterable[Vec3 | Sequence[float]], *, closed: bool) -> list[Vec3]:
+        pts = list(points)
+        plane = self.near_plane()
+        if plane is None or not pts:
+            return pts
+        origin, normal = plane
+
+        def side(p: Vec3) -> float:
+            d = _v3(p) - origin
+            return _dot3(d, normal)
+
+        raw = [_v3(p) for p in pts]
+        dists = [side(p) for p in raw]
+        if all(d >= 0.0 for d in dists):
+            return pts                      # untouched — no rounding introduced
+        if all(d < 0.0 for d in dists):
             return []
-        xs = [q.x for q in projected]
-        ys = [q.y for q in projected]
-        window = [min(xs), min(ys), max(max(xs) - min(xs), 1e-9), max(max(ys) - min(ys), 1e-9)]
-        m = window_to_viewport(window, [float(v) for v in self.box], uniform=True)
-        return [m.apply(q) for q in projected]
+
+        def cut(a: Vec3, b: Vec3, da: float, db: float) -> Vec3:
+            t = da / (da - db)
+            return Vec3(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y), a.z + t * (b.z - a.z))
+
+        kept: list[Vec3] = []
+        n = len(raw)
+        span = range(n) if closed else range(1, n)
+        if not closed and dists[0] >= 0.0:
+            kept.append(raw[0])
+        for i in span:
+            j = i - 1 if closed else i - 1
+            s, e, ds, de = raw[j], raw[i], dists[j], dists[i]
+            s_in, e_in = ds >= 0.0, de >= 0.0
+            if s_in != e_in:
+                crossing = cut(s, e, ds, de)
+                if e_in:
+                    kept.append(crossing)
+                    kept.append(e)
+                else:
+                    kept.append(crossing)
+            elif e_in:
+                kept.append(e)
+        return kept
+
+    def project_polygon(
+        self, face: Sequence[Vec3 | Sequence[float]], *, near_clip: bool = True,
+    ) -> tuple[list[Vec2], float] | None:
+        """Clip + project + depth-key a face in one pass. ``None`` when nothing
+        survives in front of the near plane."""
+        matrix = self.matrix()
+        if near_clip:
+            return clip_polygon_near(matrix, [_v3(p) for p in face])
+        pts = [matrix.try_project(p) for p in face]
+        if any(q is None for q in pts):
+            return None
+        return [q for q in pts if q is not None], self.depth_key(face)
+
+    def depth_key(self, face: Sequence[Vec3 | Sequence[float]]) -> float:
+        """Painter's-algorithm ordering key — LARGER is NEARER, for every
+        projection. See :func:`depth_key_average`."""
+        return depth_key_average(self.matrix(), [_v3(p) for p in face])
+
+    def is_back_face(self, pts: Sequence[Vec2]) -> bool:
+        """Screen-space winding cull — see :func:`is_back_face`."""
+        return is_back_face(pts)
+
+    def fit(self, faces: Sequence[Sequence[Vec2]]) -> list[list[Vec2]]:
+        """The isotropic window → viewport fit, computed once over EVERY face so
+        a scene keeps its proportions. This is the single copy of the fit that
+        :class:`~frameforge_sdk.Scene3D` also uses."""
+        all_points = [p for face in faces for p in face]
+        if not all_points:
+            return [[] for _ in faces]
+        bw, bh = float(self.box[2]), float(self.box[3])
+        min_x = min(p.x for p in all_points)
+        max_x = max(p.x for p in all_points)
+        min_y = min(p.y for p in all_points)
+        max_y = max(p.y for p in all_points)
+        window = [min_x, min_y, max(max_x - min_x, 1e-9), max(max_y - min_y, 1e-9)]
+        scale = window_to_viewport(window, [0.0, 0.0, bw, bh], uniform=True).a
+        ox = (bw - (max_x - min_x) * scale) / 2
+        oy = (bh - (max_y - min_y) * scale) / 2
+        return [[Vec2(ox + (p.x - min_x) * scale, oy + (p.y - min_y) * scale) for p in face]
+                for face in faces]
+
+    # ---- the whole pipeline, for loose points ---------------------------- #
+    def project(
+        self,
+        points: Iterable[Vec3 | Sequence[float]],
+        *,
+        mode: str = "polyline",
+    ) -> list[Vec2]:
+        """World points → clipped, projected, box-fitted page coordinates.
+
+        ``mode="polyline"`` (default) treats the input as a connected chain and
+        CUTS segments at the near plane. ``mode="polygon"`` closes the chain.
+        ``mode="points"`` treats it as an unordered cloud and drops the vertices
+        behind the plane — the pre-v1.1 behaviour, correct only when there are no
+        edges to preserve.
+        """
+        if mode not in ("polyline", "polygon", "points"):
+            raise ValueError(f"unsupported ViewingPipeline mode: {mode!r}")
+        matrix = self.matrix()
+        if mode == "points":
+            kept = [q for q in (matrix.try_project(_v3(p)) for p in points) if q is not None]
+        else:
+            clipped = (self.clip_polygon(points) if mode == "polygon"
+                       else self.clip_polyline(points))
+            kept = [q for q in (matrix.try_project(p) for p in clipped) if q is not None]
+        if not kept:
+            return []
+        return self.fit([kept])[0]
+
+
+# --------------------------------------------------------------------------- #
+#  Pipeline stages, as free functions — ONE implementation, shared by          #
+#  `ViewingPipeline` and `Scene3D`. Before v1.1 `draw.py` carried private      #
+#  copies of all three, which is how the two pipelines drifted apart.          #
+# --------------------------------------------------------------------------- #
+NEAR_EPS = 1e-9  #: the ``w >= eps`` half-space :meth:`Mat4.try_project` keeps in front
+
+
+def is_back_face(pts: Sequence[Vec2]) -> bool:
+    """Screen-space back-face test (G3): a face whose PROJECTED polygon winds
+    clockwise — signed shoelace area < 0 in FrameForge's Y-down page space —
+    faces away from the camera. Degenerate faces (< 3 points) are never culled."""
+    n = len(pts)
+    if n < 3:
+        return False
+    area = sum(pts[i].x * pts[(i + 1) % n].y - pts[(i + 1) % n].x * pts[i].y
+               for i in range(n)) / 2.0
+    return area < 0.0
+
+
+def depth_key_average(matrix: Mat4, face: Sequence[Vec3]) -> float:
+    """Painter's-algorithm depth key — LARGER = NEARER for every projection.
+
+    Callers sort ascending and paint in that order, so the face closest to the
+    camera must yield the LARGEST key (drawn last, on top).
+
+    The orthographic/isometric path (homogeneous ``w == 1``) already has larger
+    transformed ``z`` = nearer. A real perspective projection inverts that — its
+    NDC depth maps near ``-> -1`` and far ``-> +1`` — so the perspective key is
+    negated to keep one consistent convention.
+
+    .. warning::
+       Averaging depth cannot order penetrating or cyclically overlapping faces;
+       that needs :func:`~frameforge_sdk.newell_depth_sort`, which splits them.
+    """
+    return depth_key_from_homogeneous(matrix, [matrix.apply(p) for p in face])
+
+
+def depth_key_from_homogeneous(matrix: Mat4, hom: Sequence[Sequence[float]]) -> float:
+    """:func:`depth_key_average` computed from already-transformed homogeneous
+    vertices ``(x, y, z, w)`` — used by the near-clip path, which has the clipped
+    polygon in hand and must not re-apply the matrix."""
+    w_row = matrix.values[3]
+    perspective = (abs(w_row[0]) > 1e-9 or abs(w_row[1]) > 1e-9
+                   or abs(w_row[2]) > 1e-9 or abs(w_row[3] - 1.0) > 1e-9)
+    total = 0.0
+    for v in hom:
+        w = v[3]
+        total += v[2] / w if abs(w) > 1e-12 else v[2]
+    key = total / max(1, len(hom))
+    return -key if perspective else key
+
+
+def _lerp4(a: Sequence[float], b: Sequence[float], t: float) -> tuple[float, float, float, float]:
+    return (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]),
+            a[2] + t * (b[2] - a[2]), a[3] + t * (b[3] - a[3]))
+
+
+def clip_polygon_near(
+    matrix: Mat4, face: Sequence[Vec3], near_eps: float = NEAR_EPS,
+) -> tuple[list[Vec2], float] | None:
+    """Sutherland–Hodgman clip of ``face`` against the ``w >= near_eps``
+    half-space in homogeneous clip space (G4), then project. Returns
+    ``(points, depth_key)`` for the retained front polygon, or ``None`` if
+    nothing survives. A face wholly in front is returned unchanged — same vertex
+    order, same projected coordinates, same depth — as the unclipped path."""
+    hom = [matrix.apply(p) for p in face]
+    n = len(hom)
+    kept: list[Sequence[float]] = []
+    crossing: Sequence[float] = (0.0, 0.0, 0.0, 0.0)
+    for i in range(n):
+        s, e = hom[i - 1], hom[i]           # closed polygon: edge (prev → current)
+        s_in, e_in = s[3] >= near_eps, e[3] >= near_eps
+        if s_in != e_in:                    # the edge crosses the plane → split it
+            denom = e[3] - s[3]
+            t = (near_eps - s[3]) / denom if abs(denom) > 1e-30 else 0.0
+            crossing = _lerp4(s, e, t)
+        if e_in:
+            if not s_in:
+                kept.append(crossing)
+            kept.append(e)
+        elif s_in:
+            kept.append(crossing)
+    if len(kept) < 3:
+        return None
+    pts = [Vec2(v[0] / v[3], v[1] / v[3]) for v in kept]
+    return pts, depth_key_from_homogeneous(matrix, kept)
 
 
 @dataclass(frozen=True)
@@ -1095,8 +1318,12 @@ __all__ = [
     "ViewingPipeline",
     "aabb",
     "aabb3",
+    "clip_polygon_near",
     "convex_hull",
     "convex_hull_3d",
+    "depth_key_average",
+    "depth_key_from_homogeneous",
+    "is_back_face",
     "obb",
     "line_intersection",
     "mirror",
