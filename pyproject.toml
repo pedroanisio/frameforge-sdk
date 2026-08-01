@@ -31,7 +31,7 @@ classifiers = [
 # list short: the contract, and a YAML parser for the serialize/parse round
 # trip. Everything else the 59 modules need is the standard library.
 dependencies = [
-    "frameforge-api>=1.2.0",   # the deprecation registry + codemod (`ff-codemod`)
+    "frameforge-api>=1.2,<2",   # the deprecation registry + codemod (`ff-codemod`)
     "pyyaml>=6",
 ]
 
