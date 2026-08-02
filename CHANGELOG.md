@@ -6,7 +6,139 @@ moves on its own schedule and is never this number.*
 
 ---
 
-## Unreleased
+## 1.2.0 — a surface you can compose (2026-08-02)
+
+*Carries FrameForge document contract `HEAD_VERSION = 2.11.0` via
+`frameforge-api>=1.2,<2` — unchanged. Additive: no builder, no export and no
+return type that existed in 1.1.0 behaves differently.*
+
+Four measurements of the SDK's own surface, taken against Evans's *Supple
+Design* chapter (DDD ch. 10) and Lidwell/Holden/Butler's *Universal Principles
+of Design* (§089 Hick's Law, §147 Progressive Disclosure):
+
+| measured | was | consequence |
+|---|---|---|
+| public callables returning a bare mapping | 111 of 569 | an authored object could not be held or composed |
+| `**fields: Any` sites | 214 | 277 contract keys named nowhere; a typo surfaced at `build()` |
+| names in `__all__` | 358 | one flat namespace, no entry surface |
+| distinct return annotations | 134 | `Box.center` answered off the vocabulary |
+
+The SDK already demonstrated the fix in its geometry kernel — `planar.union` is
+closed under rings, `Box.inset` under boxes. This release propagates that
+discipline to the object layer, the keyword bags, the namespace, and `Box`.
+
+### `Obj` — the document object as a value
+
+New `frameforge_sdk.objects`, exported as `Obj`, `as_obj`, `objects`. An
+immutable `dict` whose operations are CLOSED — each takes an `Obj` and returns
+one:
+
+```python
+banner = Obj.rect(box=[0, 0, 1280, 96]).styled(fill="#0E0F11").named("banner")
+page.add(banner + Obj.text(box=[64, 24, 800, 48], text="Q3 results"))
+```
+
+`with_`, `without`, `at`, `move`, `styled`, `named`, `grouped_with`/`+`, plus
+`Obj.rect/text/ellipse/circle/line/polyline/path/image/group`. `.box` answers in
+`Box`, `.children` in `Obj`s, and mutating raises `TypeError`.
+
+- Being a `dict`, it needed **no change at any call site**: `page.add`,
+  `page.extend`, `stack.add`, `expand()`, `validate_document()`, `recolor()`,
+  provenance capture and both serializers all take it, and it never leaks into
+  the serialized tree.
+- `a + b` groups; adding to an ANONYMOUS group absorbs (so `a + b + c` is flat),
+  while adding to a NAMED one nests — a group with an id is addressable, and
+  absorbing into it would change what that id refers to.
+
+### Every contract key has a name
+
+New `tooling/gen_field_types.py` generates `_fieldtypes.py`: a `total=False`
+`TypedDict` per contract class — **125 classes, 1974 keys** — the `Unpack`
+(PEP 692) vocabulary behind the `**fields` bags.
+
+- `tooling/audit_api_coverage.py` goes from `unnamed 277` to **`unnamed 0`**,
+  and `--strict` passes. `make fieldtypes-check` is a new gate in `make check`.
+- Generated, not hand-written, for the reason `fieldsets.py`'s own docstring
+  gives: a hand-written mirror of a closed contract rots. `NAMED_KEYS` publishes
+  the roster as data; `unnamed_keys()` reads the gap from the live contract.
+- No runtime cost and no new dependency: the module imports only `typing`, and
+  annotation sites use `typing.Unpack` under `TYPE_CHECKING`.
+
+### The surface has layers
+
+New `frameforge_sdk.tiers`: `CORE` (46 names, budgeted at 48), `MODULES` (45
+capability modules, each with the one line that says when to reach for it),
+`PLUMBING`, plus `tier_of(name)` and `describe()`. Held bidirectional by a test,
+so a module added tomorrow fails the gate until someone classifies it.
+
+`__all__` is unchanged apart from the new exports — narrowing it is a separate,
+breaking step, and this declares and tests the target so that step is mechanical.
+
+### Diagnostics that name your file — now for design too, not just the contract
+
+1.1.0 taught contract rejections to say `my_deck.py:41 in cover_page`. The same
+join now serves the other reporter: `validate_static_rules` and
+`lint_deprecations` both answer with a `ValidationReport` whose every `Issue`
+carries a JSON pointer — the very keys `provenance_map()` is keyed by.
+
+- New `explain_validation_report(report, provenance)` -> `ExplainedReport` of
+  `DesignProblem`s, each with `rule_id`, `severity`, `path`, `message` and
+  `site`. `.errors`/`.warnings`/`.notices` split by severity; `.format()`
+  renders; `.to_dict()` is JSON-safe for an MCP server.
+- `DocumentBuilder.write(fail_on_error=True)` now attaches the explanation to
+  its `StaticValidationError` as a PEP 678 note, exactly as `build()` does for a
+  contract rejection. Still no new exception type.
+
+### `Box` is closed, and answers in the vocabulary
+
+New `Box.corners()`, `scaled`, `union`, `intersection`, `split_x`, `split_y` —
+all closed under `Box`. `intersection` returns `None` rather than a zero or
+negative box, because an empty overlap is not a region.
+
+`Box.center` now returns `Vec2` rather than `list[float]`. **This is not a
+breaking change**: `Vec2` and `Vec3` gained the sequence protocol they
+conceptually already had, so a centre still unpacks, indexes, iterates and has a
+length. See MIGRATION.md for the one residual difference.
+
+### Housekeeping
+
+- `objects.py`, `tiers.py` and `_fieldtypes.py` are declared in
+  `extract_sdk.py`'s `SDK_OWNED`, without which a future `make extract` would
+  delete them.
+- `make fieldtypes` / `make fieldtypes-check` added; `make lint` now covers the
+  new SDK-owned modules; `make check` runs the new gate.
+- New `docs/supple-surface.md`, `examples/supple_surface.py`, and 478 tests.
+
+---
+
+## 1.1.0 — errors that name your file, keys that have names (2026-08-01)
+
+*Carries FrameForge document contract `HEAD_VERSION = 2.11.0` via
+`frameforge-api>=1.2,<2` — unchanged. This number is the authoring API's, and
+moves because the authoring API gained surface, not because the contract did.*
+
+### Dependency pins are bounded, consistent, and gated
+
+A pin audit across the eight family repositories found defects that a local run
+can never surface, because siblings resolve by path in development and by
+version only once published. `tests/test_dependency_pins.py` (new) now reads
+`pyproject.toml` and `uv.lock` directly and fails on:
+
+- a family requirement with no floor or **no cap** — a future major accepted
+  without review;
+- a cap that is not the next major (`<2` for a 1.x floor, `<1` for a 0.x one);
+- an **extra restating a lower floor** than the base requirement for the same
+  package — harmless while both are present, since the resolver intersects
+  them, but a real defect the moment the base pin is edited;
+- a **lockfile recording a version the sibling checkout no longer has**, which
+  `uv sync` would faithfully reproduce.
+
+- `frameforge-fonts>=0.1.0` in the `metrics` extra and `frameforge-render>=1.9`
+  in the dev group were both **uncapped**; capped at `<1` and `<2`.
+
+The gate reads `pyproject.toml` through the family's guarded `tomllib` /
+`tomli` idiom, so it runs on the Python 3.10 floor the package claims; `tomli`
+is declared as a dev dependency, marked to be a no-op on 3.11+.
 
 ### Developer experience: errors that name your file, keys that have names
 

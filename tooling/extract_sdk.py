@@ -95,7 +95,23 @@ GENERATED = {"_metrics_port.py"}
 #:
 #: Modules authored here that are NOT listed will be deleted by a future
 #: `make extract`. If you add one, add it here in the same commit.
-SDK_OWNED = {"explain.py", "fieldsets.py"}
+SDK_OWNED = {
+    # Added by the CG-canon work (docs/backlog.md H-1): authored here, and
+    # unlisted they would be destroyed by the rmtree rather than reported.
+    "curves.py",
+    "spatial.py",
+    "explain.py",
+    "fieldsets.py",
+    "objects.py",
+    "tiers.py",
+    # Written by `tooling/gen_field_types.py` from the contract, not by hand and
+    # not by upstream. It is listed here rather than in `GENERATED` because
+    # `GENERATED` means "the content is a string constant in this script", and
+    # 3000 lines of TypedDicts belong in a file ruff and a diff can reach. For
+    # SDK_OWNED entries `--check` asserts presence, which is the honest
+    # guarantee here too: the generator + its drift gate own the content.
+    "_fieldtypes.py",
+}
 
 # --------------------------------------------------------------------------- #
 #  The port: real font metrics, optional, degrading exactly as upstream does   #
@@ -205,10 +221,15 @@ _SVG_INGEST = (
 )
 
 
-#: `build`/`build_dict` are the two places holding BOTH the document and its
-#: provenance map at the moment the contract rejects it, so they are where an
+#: `build`/`build_dict`/`write` are the places holding BOTH the document and its
+#: provenance map at the moment something rejects it, so they are where an
 #: authoring site can still be attached to the error. Decorating is a one-line
-#: insertion per method; rewriting either body would make this script a fork.
+#: insertion per method; rewriting any body would make this script a fork.
+#:
+#: `write` joined them for the design diagnostics (F5): it is where an author
+#: meets `validate_static_rules`, and a `StaticValidationError` reports in the
+#: document's coordinates exactly as a contract rejection does. One decorator
+#: handles both, so this stays a list of signatures rather than a dispatch table.
 _EXPLAINED_IMPORT = (
     "from frameforge_sdk.expand import ExpandOptions, expand\n",
     "from frameforge_sdk.expand import ExpandOptions, expand\n"
@@ -218,6 +239,7 @@ _EXPLAINED_IMPORT = (
 _EXPLAINED_METHODS = (
     "    def build_dict(self, *, expand_reuse: bool = True) -> dict[str, Any]:\n",
     "    def build(self, *, expand_reuse: bool = True):\n",
+    "    def write(\n",
 )
 
 #: `RenderOutput` sits at `targets[].output`, and `define_target` had neither an
@@ -246,9 +268,12 @@ _TARGET_OUTPUT_BODY = (
 #: has never heard of these modules.
 SDK_OWNED_IMPORTS = (
     "from frameforge_sdk.explain import (\n"
+    "    DesignProblem,\n"
     "    ExplainedError,\n"
+    "    ExplainedReport,\n"
     "    FieldProblem,\n"
     "    explain_validation_error,\n"
+    "    explain_validation_report,\n"
     ")\n",
     "from frameforge_sdk.fieldsets import (\n"
     "    flow_fields,\n"
@@ -257,12 +282,18 @@ SDK_OWNED_IMPORTS = (
     "    render_output,\n"
     "    rendering_contract,\n"
     ")\n",
+    "from frameforge_sdk.objects import Obj, as_obj, objects\n",
+    # `tiers` is imported as a MODULE, not as names: it maps 358 exports into
+    # layers, so re-exporting its contents into the flat namespace it exists to
+    # make navigable would be self-defeating.
+    "from frameforge_sdk import tiers\n",
 )
 
 SDK_OWNED_EXPORTS = [
-    "ExplainedError", "FieldProblem", "explain_validation_error",
-    "flow_fields", "named_keys", "object_fields", "render_output",
-    "rendering_contract",
+    "DesignProblem", "ExplainedError", "ExplainedReport", "FieldProblem",
+    "Obj", "as_obj", "explain_validation_error", "explain_validation_report",
+    "flow_fields", "named_keys", "object_fields", "objects", "render_output",
+    "rendering_contract", "tiers",
 ]
 
 

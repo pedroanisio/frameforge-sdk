@@ -308,6 +308,7 @@ class DocumentBuilder:
             return {}
         return _provenance_map(self._doc)
 
+    @explained
     def write(
         self,
         path: str | FsPath,

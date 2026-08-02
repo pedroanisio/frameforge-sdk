@@ -5,7 +5,7 @@ disclaimer: >
 last_verified: 2026-08-01
 tool_versions:
   - tool: frameforge-sdk
-    version: 1.0.0
+    version: 1.1.0
 ---
 
 # How to make SDK text geometry use a portable font closure
@@ -221,6 +221,137 @@ doc.define_target("print", canvas="A4",
 ## Verification
 
 ```bash
-make test     # 220 passed
+make test     # green, including tests/test_dependency_pins.py
 make audit    # unnamed keys 107 (was 277); blocked 0
+```
+
+## 5. Nothing here changes a pin you depend on
+
+`frameforge-sdk` 1.1.0 tightens two of its OWN declarations —
+`frameforge-fonts` in the `metrics` extra is capped at `<1`, and the dev-group
+`frameforge-render` at `<2`. Both are ranges this package accepts, not ranges
+it asks of you, so no consumer requirement changes. If you pin
+`frameforge-sdk>=1.0,<2` you already accept 1.1.0; pin `>=1.1,<2` only if you
+need `explain_validation_error` or `fieldsets`.
+
+---
+
+# How to adopt the v1.2 supple-surface changes
+
+## Overview
+
+v1.2 is **additive**. Nothing that worked in 1.1 stops working, and there is no
+step you must take to keep a working document building. Read this to find out
+what is now available, and for the one place where a return value changed shape.
+
+## 1. `Box.center` answers in `Vec2` — and that is not a break
+
+`Box.center` returned `list[float]` and now returns
+:class:`~frameforge_sdk.geometry.Vec2`, so a geometric query hands back
+something you can keep composing with:
+
+```python
+box.center + Vec2(1, 1)          # was impossible; the list had to be re-wrapped
+polygon_area(box.corners())      # corners feed the kernel directly
+```
+
+`Vec2` and `Vec3` gained the sequence protocol in the same release, precisely so
+this would not break anyone. Every one of these keeps working unchanged:
+
+```python
+cx, cy = box.center              # unpacks
+box.center[0]                    # indexes
+len(box.center)                  # 2
+list(box.center)                 # [50.0, 25.0]
+```
+
+**The one residual difference** is equality against a literal list:
+
+```python
+box.center == [50, 25]           # was True, now False
+box.center == Vec2(50, 25)       # use this
+list(box.center) == [50, 25]     # or this, if a list is what you have
+```
+
+This is almost always in a test assertion rather than in document code. There
+were no call sites of `Box.center` in this repository, its tests, or its
+examples.
+
+## 2. Composing objects as values — optional, and worth it
+
+Builder methods still return the builder, so every existing page keeps building.
+What is new is that you can hold an object instead:
+
+```python
+from frameforge_sdk import Obj
+
+card = Obj.rect().styled(fill="#1C1C1A", stroke="#C2410C").with_(radius=8)
+page.extend([card.at(cell).named(f"card-{i}")
+             for i, cell in enumerate(content.column(3, gap=12))])
+```
+
+Before, re-placing one shape three times meant either three `page.rect(...)`
+calls with the fields repeated, or hand-written `{"type": "rect", ...}` dicts.
+`Obj` is a `dict`, so it goes wherever a dict went — mixing the two styles in one
+document is fine and needs no conversion.
+
+To lift existing helper output (widgets, charts, `svg_to_objects`) into the same
+vocabulary, use `as_obj(one)` / `objects(many)`.
+
+## 3. Typos in `**fields` can now be caught by a type checker
+
+Nothing changes at runtime; the contract still decides. But the keys now have
+names a checker can see:
+
+```python
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from typing import Unpack                       # 3.11+
+    from frameforge_sdk._fieldtypes import RectFields
+
+def banner(**fields: "Unpack[RectFields]") -> Obj:
+    return Obj.rect(**fields)
+```
+
+`frameforge_sdk._fieldtypes.NAMED_KEYS` publishes the same roster as data. On a
+type checker configured for Python 3.10, `typing.Unpack` will not resolve — point
+it at 3.11+ or add `typing_extensions` yourself; the runtime floor is unaffected.
+
+## 4. Design diagnostics now name your file too
+
+v1.1 did this for contract rejections. The same treatment now covers
+`validate_static_rules` and `lint_deprecations`:
+
+```python
+from frameforge_sdk import explain_validation_report, lint_deprecations
+
+report = lint_deprecations(doc.build_dict())
+print(explain_validation_report(report, doc.provenance_map()).format())
+# my_deck.py:41 in cover_page
+#   [info] deprecated-alias-circle: circle is an ellipse with rx == ry — use `ellipse`
+```
+
+`write(fail_on_error=True)` attaches the same explanation to its
+`StaticValidationError` automatically. As in v1.1, file and line need
+`DocumentBuilder(capture_provenance=True)` or `FRAMEFORGE_SDK_PROVENANCE=1`;
+without them the JSON pointer stands in and the report says so.
+
+## 5. Finding things without reading 358 names
+
+```python
+from frameforge_sdk import tiers
+
+tiers.CORE                  # the 46-name entry surface
+tiers.MODULES["planar"]     # when to reach for a module
+tiers.tier_of("union")      # 'module:planar'
+```
+
+`__all__` is unchanged, so nothing you import today moves. A future release may
+narrow it; `tiers` is the map for that change and will carry its own migration.
+
+## Verification
+
+```bash
+uv run pytest
+uv run python -m examples.supple_surface
 ```

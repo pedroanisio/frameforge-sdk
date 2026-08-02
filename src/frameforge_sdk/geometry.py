@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Callable, Iterable, Sequence
+from typing import Callable, Iterable, Iterator, Sequence
 
 
 @dataclass(frozen=True)
@@ -27,6 +27,19 @@ class Vec2:
     def tuple(self) -> tuple[float, float]:
         return (self.x, self.y)
 
+    # A point IS a 2-sequence, and the SDK already relies on that everywhere it
+    # accepts one. Saying so lets a `Vec2` go wherever an `[x, y]` list went —
+    # which is what lets `Box.center` answer in the vocabulary (v1.2) without
+    # that being a breaking change for anyone unpacking or indexing the result.
+    def __iter__(self) -> Iterator[float]:
+        return iter((self.x, self.y))
+
+    def __len__(self) -> int:
+        return 2
+
+    def __getitem__(self, index: int) -> float:
+        return (self.x, self.y)[index]
+
 
 @dataclass(frozen=True)
 class Vec3:
@@ -49,6 +62,16 @@ class Vec3:
 
     def tuple(self) -> tuple[float, float, float]:
         return (self.x, self.y, self.z)
+
+    # Same reasoning as `Vec2`: a point is a sequence of its coordinates.
+    def __iter__(self) -> Iterator[float]:
+        return iter((self.x, self.y, self.z))
+
+    def __len__(self) -> int:
+        return 3
+
+    def __getitem__(self, index: int) -> float:
+        return (self.x, self.y, self.z)[index]
 
 
 @dataclass(frozen=True)

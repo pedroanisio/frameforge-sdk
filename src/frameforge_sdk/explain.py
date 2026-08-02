@@ -51,11 +51,23 @@ from frameforge_sdk.model import model_module
 from frameforge_sdk.provenance import PROVENANCE_ENV
 
 __all__ = [
+    "DesignProblem",
     "ExplainedError",
+    "ExplainedReport",
     "FieldProblem",
     "explain_validation_error",
+    "explain_validation_report",
     "explained",
 ]
+
+#: Shown when nothing could be located, on both report types. Provenance capture
+#: is OFF unless asked for, because recording a stack per authored node is not
+#: free — and the person reading a diagnostic is exactly the person who would
+#: pay that price, so name the switch rather than silently reporting less.
+_NO_SITES_HINT = (
+    "\n\nNo authoring sites recorded — to get file and line here, build with "
+    "DocumentBuilder(capture_provenance=True) or set {env}=1."
+)
 
 #: How alike a mistyped key must be to a real one before we name it. Tuned so
 #: that a transposition or a dropped letter suggests ('strok_width' ->
@@ -140,16 +152,7 @@ class ExplainedError:
     def format(self) -> str:
         body = "\n".join(problem.format() for problem in self.problems)
         if self.problems and not self.located:
-            # Provenance capture is OFF unless asked for (`_FALSE_VALUES`
-            # includes the empty string), because recording a stack per
-            # authored node is not free. Someone reading a rejection is
-            # exactly the person who would pay that price, so tell them the
-            # switch exists instead of silently giving them the weaker report.
-            body += (
-                "\n\nNo authoring sites recorded — to get file and line here, build with "
-                "DocumentBuilder(capture_provenance=True) or set "
-                f"{PROVENANCE_ENV}=1."
-            )
+            body += _NO_SITES_HINT.format(env=PROVENANCE_ENV)
         return body
 
     def to_dict(self) -> dict[str, Any]:
@@ -369,6 +372,165 @@ def explain_validation_error(
 # --------------------------------------------------------------------------- #
 #  The wiring                                                                 #
 # --------------------------------------------------------------------------- #
+# --------------------------------------------------------------------------- #
+#  Design diagnostics — the same join, for the other reporter                  #
+#                                                                              #
+#  A contract rejection is not the only thing that reaches an author in the     #
+#  DOCUMENT's coordinates rather than their own. `validate_static_rules` (the   #
+#  engine's rules, text fit, collisions) and `lint_deprecations` (retired       #
+#  spellings) both answer with a `ValidationReport` whose every `Issue` carries #
+#  a JSON pointer — the very keys `provenance_map()` is keyed by. So the join   #
+#  was already built and simply wired to one of its two users.                  #
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class DesignProblem:
+    """One reported issue, in the author's coordinates rather than the document's."""
+
+    rule_id: str
+    """The rule that fired, e.g. ``deprecated-alias-circle`` — stable to switch on."""
+
+    severity: str
+    """``error``, ``warning``, or an advisory level such as ``info``."""
+
+    path: str
+    """The JSON pointer the validator reported, e.g. ``/pages/0/layers/0/objects/0``."""
+
+    message: str
+    """The validator's own explanation, unedited."""
+
+    site: dict[str, Any] | None
+    """``{file, line, function}`` of the call that authored the node, if captured."""
+
+    def format(self) -> str:
+        """One or two lines, leading with wherever the author can act."""
+        if self.site:
+            where = f"{self.site.get('file')}:{self.site.get('line')}"
+            function = self.site.get("function")
+            if function and function != "<module>":
+                where += f" in {function}"
+        else:
+            where = self.path or "<document root>"
+        return f"{where}\n  [{self.severity}] {self.rule_id}: {self.message}"
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-safe form, for an MCP server or any other machine reader."""
+        return {
+            "rule_id": self.rule_id,
+            "severity": self.severity,
+            "path": self.path,
+            "message": self.message,
+            "site": dict(self.site) if self.site else None,
+        }
+
+
+@dataclass(frozen=True)
+class ExplainedReport:
+    """Every diagnostic in one validated document, located."""
+
+    problems: tuple[DesignProblem, ...]
+    ok: bool = True
+    """The verdict carried through from the report, so a caller that only holds
+    the explanation still knows whether the document passed."""
+
+    def __bool__(self) -> bool:
+        return bool(self.problems)
+
+    def __len__(self) -> int:
+        return len(self.problems)
+
+    @property
+    def located(self) -> bool:
+        """True when at least one problem carries an authoring site."""
+        return any(problem.site for problem in self.problems)
+
+    @property
+    def errors(self) -> tuple[DesignProblem, ...]:
+        """Problems that make the document invalid."""
+        return tuple(p for p in self.problems if p.severity == "error")
+
+    @property
+    def warnings(self) -> tuple[DesignProblem, ...]:
+        return tuple(p for p in self.problems if p.severity == "warning")
+
+    @property
+    def notices(self) -> tuple[DesignProblem, ...]:
+        """Everything below a warning — advisories such as ``info``.
+
+        Named rather than lumped into `warnings` because a deprecation advisory
+        and a rule violation call for different responses, and a caller that
+        gates on severity should not have to re-derive the ladder.
+        """
+        return tuple(p for p in self.problems if p.severity not in ("error", "warning"))
+
+    def format(self) -> str:
+        body = "\n".join(problem.format() for problem in self.problems)
+        if self.problems and not self.located:
+            body += _NO_SITES_HINT.format(env=PROVENANCE_ENV)
+        return body
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "located": self.located,
+            "problems": [problem.to_dict() for problem in self.problems],
+        }
+
+
+def explain_validation_report(
+    report: Any, provenance: dict[str, Any] | None = None
+) -> ExplainedReport:
+    """Re-express a :class:`~frameforge_sdk.validate.ValidationReport` in the
+    author's coordinates.
+
+    Works for any producer of that type — :func:`~frameforge_sdk.validate.
+    validate_static_rules` and :func:`~frameforge_sdk.lint_deprecations` today —
+    because it is typed on the report, not on whoever made it.
+
+    ``provenance`` is a :meth:`~frameforge_sdk.DocumentBuilder.provenance_map`
+    result. It is optional and may be empty: without it every issue is still
+    reported, with its JSON pointer standing in for a file and a line.
+    """
+    provenance = provenance or {}
+    prefixes = _pointer_prefixes(provenance)
+    problems: list[DesignProblem] = []
+
+    for issue in getattr(report, "issues", ()):
+        path = str(getattr(issue, "path", "") or "")
+        # An `Issue.path` is already a JSON pointer, but it can point DEEPER than
+        # any authored node (`.../objects/0/style/fill`). Walking it segment by
+        # segment finds the deepest node that was actually authored, which is the
+        # line the author can act on — the same rule the error path uses.
+        _, site = _site_for(tuple(p for p in path.split("/") if p), provenance, prefixes)
+        problems.append(DesignProblem(
+            rule_id=str(getattr(issue, "rule_id", "") or ""),
+            severity=str(getattr(issue, "severity", "") or ""),
+            path=path,
+            message=str(getattr(issue, "message", "") or ""),
+            site=site,
+        ))
+
+    return ExplainedReport(tuple(problems), ok=bool(getattr(report, "ok", True)))
+
+
+def attach_report_explanation(error: Any, provenance: dict[str, Any] | None) -> None:
+    """Attach a design explanation to a raised error as a PEP 678 note.
+
+    Best effort, for the same reason :func:`attach_explanation` is: an explainer
+    that raises would replace a precise diagnostic with a bug in the explainer.
+    """
+    try:
+        report = explain_validation_report(getattr(error, "report", None), provenance)
+        if not report.problems:
+            return
+        note = error.add_note  # absent on Python 3.10; nothing else to do there
+    except Exception:  # pragma: no cover
+        return
+    try:
+        note("\nAuthored at:\n" + report.format())
+    except Exception:  # pragma: no cover
+        return
+
+
 def attach_explanation(error: ValidationError, provenance: dict[str, Any] | None) -> None:
     """Attach the explanation to ``error`` as a PEP 678 note, best effort.
 
@@ -392,21 +554,37 @@ def attach_explanation(error: ValidationError, provenance: dict[str, Any] | None
 def explained(method):
     """Wrap a builder method so a rejection carries its authoring sites.
 
-    Applied by the extraction script to ``DocumentBuilder.build`` and
-    ``.build_dict`` — the two places that hold both the document and its
-    provenance map at the moment the contract says no.
+    Applied by the extraction script to ``DocumentBuilder.build``, ``.build_dict``
+    and ``.write`` — the places that hold both the document and its provenance
+    map at the moment something says no.
+
+    Both kinds of "no" are handled, because an author does not experience them
+    as different problems: the CONTRACT's rejection (``ValidationError``, from
+    ``build``) and the STATIC RULES' (``StaticValidationError``, from
+    ``write(fail_on_error=True)``) are each reported in the document's
+    coordinates and each need to be re-expressed in the author's.
     """
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
         try:
             return method(self, *args, **kwargs)
-        except ValidationError as exc:
+        except Exception as exc:
+            # Imported here, not at module scope: `validate` reaches for the
+            # engine and this module is imported by `author`, which every
+            # document build goes through.
+            from frameforge_sdk.validate import StaticValidationError
+
+            if not isinstance(exc, (ValidationError, StaticValidationError)):
+                raise
             provenance: dict[str, Any] | None
             try:
                 provenance = self.provenance_map()
             except Exception:  # pragma: no cover
                 provenance = None
-            attach_explanation(exc, provenance)
+            if isinstance(exc, ValidationError):
+                attach_explanation(exc, provenance)
+            else:
+                attach_report_explanation(exc, provenance)
             raise
 
     return wrapper

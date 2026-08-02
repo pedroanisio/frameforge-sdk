@@ -314,11 +314,12 @@ dev = [
     { name = "pytest", specifier = ">=8" },
     { name = "pyyaml", specifier = ">=6" },
     { name = "ruff", specifier = ">=0.6" },
+    { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=2" },
 ]
 
 [[package]]
 name = "frameforge-sdk"
-version = "1.0.0"
+version = "1.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "frameforge-api" },
@@ -342,6 +343,7 @@ dev = [
     { name = "pytest-cov" },
     { name = "pyyaml" },
     { name = "ruff" },
+    { name = "tomli", marker = "python_full_version < '3.11'" },
 ]
 
 [package.metadata]
@@ -362,11 +364,12 @@ dev = [
     { name = "pytest-cov", specifier = ">=5" },
     { name = "pyyaml", specifier = ">=6" },
     { name = "ruff", specifier = ">=0.6" },
+    { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=2" },
 ]
 
 [[package]]
 name = "frameforge-vision"
-version = "1.0.0"
+version = "1.1.0"
 source = { editable = "../frameforge-vision" }
 dependencies = [
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
@@ -386,6 +389,7 @@ requires-dist = [
     { name = "pillow", marker = "extra == 'vlm'", specifier = ">=10" },
     { name = "pytesseract", marker = "extra == 'ocr'", specifier = ">=0.3.10" },
     { name = "torch", marker = "extra == 'vlm'", specifier = ">=2.2" },
+    { name = "torchvision", marker = "extra == 'vlm'", specifier = ">=0.17" },
     { name = "transformers", marker = "extra == 'vlm'", specifier = ">=4.46" },
 ]
 provides-extras = ["cv", "ocr", "author", "raster", "vlm"]
@@ -399,6 +403,7 @@ dev = [
     { name = "pytest-cov", specifier = ">=5" },
     { name = "pyyaml", specifier = ">=6" },
     { name = "ruff", specifier = ">=0.6" },
+    { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=2" },
 ]
 
 [[package]]

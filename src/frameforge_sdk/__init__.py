@@ -83,10 +83,15 @@ from frameforge_sdk.curves import (
 from frameforge_sdk.spatial import AABBTree, Quadtree, bounds_of
 from frameforge_sdk.expand import ExpandOptions, ExpandedDocument, expand
 from frameforge_sdk.explain import (
+    DesignProblem,
     ExplainedError,
+    ExplainedReport,
     FieldProblem,
     explain_validation_error,
+    explain_validation_report,
 )
+from frameforge_sdk.objects import Obj, as_obj, objects
+from frameforge_sdk import tiers
 from frameforge_sdk.humanize import Hand, apply_humanize
 from frameforge_sdk.separate import apply_separation, separate_rects
 from frameforge_sdk.geometry import (
@@ -377,8 +382,11 @@ __all__ = [
     "ExpandOptions",
     "ExpandedDocument",
     "ExplainedError",
+    "ExplainedReport",
     "FaceMetrics",
     "FieldProblem",
+    "DesignProblem",
+    "Obj",
     "FigureAsset",
     "FigureContent",
     "FigurePlacement",
@@ -520,6 +528,10 @@ __all__ = [
     "eval_expr",
     "expand",
     "explain_validation_error",
+    "as_obj",
+    "objects",
+    "tiers",
+    "explain_validation_report",
     "extend_segment",
     "extract_objects",
     "extrude",

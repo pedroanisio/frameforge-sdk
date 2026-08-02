@@ -9,7 +9,7 @@ name = "frameforge-sdk"
 # 1.0.0 because the authoring API is not new: it is the monorepo's SDK,
 # extracted unchanged and already carrying the whole example corpus. Semver
 # applies from here — a breaking change to a builder is a 2.0.0.
-version = "1.0.0"
+version = "1.2.0"
 description = "The FrameForge v2 authoring SDK — build documents in Python against the frameforge-api contract"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -48,7 +48,10 @@ svg = ["frameforge-vision>=1.0,<2"]
 # `fontTools` is listed explicitly even though frameforge-fonts already requires
 # it: `metrics.font_kern_pairs` imports it directly (lazily, degrading to `{}`),
 # so it is a dependency of THIS package's code, not one inherited by luck.
-metrics = ["frameforge-fonts>=0.1.0", "fonttools>=4.53"]
+# `frameforge-fonts` is pre-1.0 and capped at the next MAJOR, matching the
+# `<2` every other family pin uses. See tests/test_dependency_pins.py for why
+# the cap is not the next minor.
+metrics = ["frameforge-fonts>=0.1.0,<1", "fonttools>=4.53"]
 
 [project.urls]
 Repository = "https://github.com/pedroanisio/frameforge-sdk"
@@ -68,12 +71,16 @@ frameforge-render = { path = "../frameforge-render", editable = true }
 
 [dependency-groups]
 dev = [
+    # TOML backport for the pin gate, which reads pyproject.toml. stdlib
+    # `tomllib` is 3.11+ while requires-python is >=3.10, so the guarded
+    # `import tomllib / except: import tomli` fallback needs this to resolve.
+    "tomli>=2 ; python_version < '3.11'",
     # DEV ONLY, and deliberately so. The SDK authors documents and does not
     # render them — that seam is the reason this package exists. The engine is
     # here purely so `examples/showcase` can rasterise its own output to SVG and
     # `tests/test_showcase_render.py` can prove the documents actually draw.
     # It must never appear in [project.dependencies].
-    "frameforge-render>=1.9",
+    "frameforge-render>=1.9,<2",
     "mypy>=1.11",
     "pytest>=8",
     "pytest-cov>=5",

@@ -49,6 +49,59 @@ Roughly 320 exports over 60 modules, all of it composition:
 | **Authoring errors** | `explain_validation_error` — a rejected document reported at the file and line that wrote it, with did-you-mean |
 | **Named fields** | `object_fields`, `flow_fields`, `render_output`, `rendering_contract` — checked, completable keywords for contract keys the builders leave to `**fields` |
 
+### Composing, not emitting
+
+Builder methods return the builder, so the object they just made is out of
+reach. `Obj` is that object as a **value** — immutable, and closed under its own
+operations, so a page is composed rather than emitted:
+
+```python
+from frameforge_sdk import Obj
+
+card = Obj.rect().styled(fill="#1C1C1A", stroke="#C2410C").with_(radius=8)
+page.add(Obj.group(*[card.at(cell).named(f"card-{i}")
+                     for i, cell in enumerate(content.column(3, gap=12))]))
+```
+
+`with_` `without` `at` `move` `styled` `named` `grouped_with`/`+` all take an
+`Obj` and return one; `.box` answers in `Box`, `.children` in `Obj`s. It *is* a
+`dict`, so it goes straight into `page.add(...)` and through every validator and
+serializer unchanged. `as_obj` / `objects` lift widget and chart output into the
+same vocabulary.
+
+Every contract key has a name a type checker can see — 125 classes, 1974 keys,
+generated from the contract into `frameforge_sdk._fieldtypes` as the
+`Unpack` (PEP 692) vocabulary behind each `**fields` bag. `make fieldtypes-check`
+fails if it drifts, and `tooling/audit_api_coverage.py` reports `unnamed 0`.
+
+And when something is rejected, it is rejected at *your* file and line — the
+contract's rejections from `build()`, the static rules' from
+`write(fail_on_error=True)`, or on demand:
+
+```python
+from frameforge_sdk import explain_validation_report, lint_deprecations
+
+print(explain_validation_report(lint_deprecations(doc.build_dict()),
+                                doc.provenance_map()).format())
+```
+
+Full walkthrough: [docs/supple-surface.md](docs/supple-surface.md), worked
+example: [examples/supple_surface.py](examples/supple_surface.py).
+
+### Finding your way around
+
+`frameforge_sdk.tiers` maps the 358 exports into layers, as data — so you can ask
+rather than grep:
+
+```python
+from frameforge_sdk import tiers
+
+tiers.CORE                  # the 46-name entry surface
+tiers.MODULES["planar"]     # 'The planar kernel: booleans, offsets, path surgery, fill regions.'
+tiers.tier_of("union")      # 'module:planar'
+tiers.describe()            # the whole taxonomy, JSON-safe
+```
+
 ### Deprecated forms
 
 ```python

@@ -27,6 +27,8 @@ from dataclasses import dataclass
 import math
 from typing import Iterator, Sequence
 
+from frameforge_sdk.geometry import Vec2
+
 BoxLike = Sequence[float]
 Pad = float | Sequence[float]
 
@@ -68,8 +70,26 @@ class Box(Sequence[float]):
         return self.y + self.h
 
     @property
-    def center(self) -> list[float]:
-        return [self.x + self.w / 2, self.y + self.h / 2]
+    def center(self) -> Vec2:
+        """The midpoint, as the SDK's point type.
+
+        .. versionchanged:: 1.1
+           Was ``list[float]``. A geometric query that answers in a raw list
+           drops the author back to primitives at the moment they were reasoning
+           in shapes; :class:`~frameforge_sdk.geometry.Vec2` keeps the vocabulary
+           closed and composes with the rest of the geometry kernel. For the old
+           spelling use ``list(box.center.tuple())``.
+        """
+        return Vec2(self.x + self.w / 2, self.y + self.h / 2)
+
+    def corners(self) -> tuple[Vec2, Vec2, Vec2, Vec2]:
+        """The four corners, clockwise from the origin (page space is Y-down)."""
+        return (
+            Vec2(self.x, self.y),
+            Vec2(self.right, self.y),
+            Vec2(self.right, self.bottom),
+            Vec2(self.x, self.bottom),
+        )
 
     def list(self) -> list[float]:
         """Return this box as a plain ``[x, y, w, h]`` list."""
@@ -86,6 +106,55 @@ class Box(Sequence[float]):
     def resize(self, w: float | None = None, h: float | None = None) -> "Box":
         """Return this box with a replaced width and/or height."""
         return Box(self.x, self.y, self.w if w is None else w, self.h if h is None else h)
+
+    def scaled(self, sx: float, sy: float | None = None) -> "Box":
+        """Return this box with its extent scaled about its origin corner.
+
+        ``sy`` defaults to ``sx``. The origin is held so a scaled box stays
+        anchored where it was authored; use :meth:`move` to reposition.
+        """
+        return Box(self.x, self.y, self.w * sx, self.h * (sx if sy is None else sy))
+
+    def union(self, other: BoxLike) -> "Box":
+        """The smallest box containing both. Closed, associative, commutative."""
+        ox, oy, ow, oh = _xywh(other)
+        x, y = min(self.x, ox), min(self.y, oy)
+        right, bottom = max(self.right, ox + ow), max(self.bottom, oy + oh)
+        return Box(x, y, right - x, bottom - y)
+
+    def intersection(self, other: BoxLike) -> "Box | None":
+        """The overlap, or ``None`` when there is none.
+
+        ``None`` rather than a zero/negative box: an empty overlap is not a
+        region, and returning one that reads as a region is how a layout bug
+        gets painted instead of raised. Boxes that merely share an edge do not
+        overlap.
+        """
+        ox, oy, ow, oh = _xywh(other)
+        x, y = max(self.x, ox), max(self.y, oy)
+        right, bottom = min(self.right, ox + ow), min(self.bottom, oy + oh)
+        if right <= x or bottom <= y:
+            return None
+        return Box(x, y, right - x, bottom - y)
+
+    def split_x(self, t: float) -> tuple["Box", "Box"]:
+        """Cut vertically at fraction ``t`` of the width -> ``(left, right)``."""
+        return self._split(t, horizontal=True)
+
+    def split_y(self, t: float) -> tuple["Box", "Box"]:
+        """Cut horizontally at fraction ``t`` of the height -> ``(top, bottom)``."""
+        return self._split(t, horizontal=False)
+
+    def _split(self, t: float, *, horizontal: bool) -> tuple["Box", "Box"]:
+        if not 0.0 <= t <= 1.0:
+            raise ValueError(f"split fraction must be in 0..1, got {t!r}")
+        if horizontal:
+            cut = self.w * t
+            return Box(self.x, self.y, cut, self.h), Box(
+                self.x + cut, self.y, self.w - cut, self.h)
+        cut = self.h * t
+        return Box(self.x, self.y, self.w, cut), Box(
+            self.x, self.y + cut, self.w, self.h - cut)
 
     def row(
         self,

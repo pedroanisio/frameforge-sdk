@@ -280,3 +280,136 @@ def test_located_is_reported_to_machine_readers():
     with pytest.raises(sdk.ValidationError) as caught:
         doc.build()
     assert sdk.explain_validation_error(caught.value, doc.provenance_map()).to_dict()["located"]
+
+
+# =========================================================================== #
+#  F5 — the same treatment for DESIGN diagnostics                             #
+#                                                                             #
+#  A contract rejection is not the only thing that reaches an author in the   #
+#  document's coordinates rather than their own. `validate_static_rules` and  #
+#  `lint_deprecations` both answer with a `ValidationReport` whose every       #
+#  `Issue` carries a JSON pointer — the very keys `provenance_map()` is keyed  #
+#  by. The join was already built and was only wired to one of its two users.  #
+# =========================================================================== #
+CIRCLE = {"type": "circle", "id": "c", "center": [50, 50], "r": 20, "fill": "#d4145a"}
+
+
+def _linted():
+    """A document that BUILDS but carries a design diagnostic, with its site."""
+    doc, page = _builder()
+    page.add(CIRCLE); authored_line = inspect.currentframe().f_lineno  # noqa: E702
+    report = sdk.lint_deprecations(doc.build_dict())
+    return doc, report, authored_line
+
+
+def test_a_design_diagnostic_is_reported_at_the_line_that_authored_it():
+    doc, report, authored_line = _linted()
+
+    explained = sdk.explain_validation_report(report, doc.provenance_map())
+
+    assert len(explained.problems) == 1
+    problem = explained.problems[0]
+    assert problem.site is not None
+    assert problem.site["file"].endswith("test_explain.py")
+    assert problem.site["line"] == authored_line
+    assert problem.rule_id == "deprecated-alias-circle"
+    assert problem.severity == "info"
+    assert problem.path == "/pages/0/layers/0/objects/0"
+
+
+def test_the_formatted_design_report_leads_with_the_authoring_site():
+    doc, report, _ = _linted()
+
+    text = sdk.explain_validation_report(report, doc.provenance_map()).format()
+
+    assert "test_explain.py:" in text.splitlines()[0]
+    assert "deprecated-alias-circle" in text
+    assert "use `ellipse`" in text
+
+
+def test_a_design_report_without_provenance_still_reports_every_issue():
+    """Provenance is opt-in. Without it the pointer stands in for the line, and
+    the report says the switch exists — the same bargain the error path makes."""
+    doc, page = _builder()
+    page.add(CIRCLE)
+    report = sdk.lint_deprecations(doc.build_dict())
+
+    explained = sdk.explain_validation_report(report)
+
+    assert len(explained.problems) == 1
+    assert explained.problems[0].site is None
+    assert not explained.located
+    assert "/pages/0/layers/0/objects/0" in explained.format()
+    assert "capture_provenance=True" in explained.format()
+
+
+def test_a_clean_report_explains_to_nothing():
+    doc, page = _builder()
+    page.rect([0, 0, 10, 10])
+    explained = sdk.explain_validation_report(sdk.lint_deprecations(doc.build_dict()))
+    assert not explained
+    assert len(explained) == 0
+    assert explained.format() == ""
+
+
+def test_problems_are_split_by_severity():
+    doc, report, _ = _linted()
+    explained = sdk.explain_validation_report(report, doc.provenance_map())
+    assert explained.warnings == () and explained.errors == ()
+    assert len(explained.notices) == 1
+    assert explained.notices[0].severity == "info"
+
+
+def test_the_design_report_is_json_safe_for_a_machine_reader():
+    import json
+
+    doc, report, _ = _linted()
+    payload = sdk.explain_validation_report(report, doc.provenance_map()).to_dict()
+
+    json.loads(json.dumps(payload))
+    assert payload["located"] is True
+    assert payload["ok"] is True
+    problem = payload["problems"][0]
+    assert set(problem) == {"rule_id", "severity", "path", "message", "site"}
+
+
+def test_ok_is_carried_through_from_the_report():
+    doc, page = _builder()
+    page.add(CIRCLE)
+    report = sdk.lint_deprecations(doc.build_dict())
+    assert sdk.explain_validation_report(report).ok is report.ok
+
+
+def test_write_attaches_the_design_explanation_to_a_static_failure(tmp_path):
+    """End to end: `write(fail_on_error=True)` is where an author meets the
+    static rules, so it is where the sites must be attached — the same PEP 678
+    note `build()` already attaches for a contract rejection."""
+    from frameforge_sdk.validate import StaticValidationError
+
+    doc, page = _builder()
+    page.rect([0, 0, 10, 10])
+    report = sdk.ValidationReport(ok=False, issues=(
+        sdk.Issue(rule_id="made-up", severity="error",
+                  path="/pages/0/layers/0/objects/0", message="a static rule said no"),))
+
+    def _fail(*_args, **_kwargs):
+        return report
+
+    import frameforge_sdk.validate as validate_mod
+    original = validate_mod.validate_static_rules
+    validate_mod.validate_static_rules = _fail
+    try:
+        with pytest.raises(StaticValidationError) as caught:
+            doc.write(tmp_path / "out.fg.yaml", fail_on_error=True)
+    finally:
+        validate_mod.validate_static_rules = original
+
+    notes = "\n".join(getattr(caught.value, "__notes__", []))
+    assert "test_explain.py:" in notes
+    assert "made-up" in notes
+
+
+def test_the_design_explanation_is_exported_from_the_package_root():
+    for name in ("explain_validation_report", "ExplainedReport", "DesignProblem"):
+        assert hasattr(sdk, name), f"{name} is not exported"
+        assert name in sdk.__all__
